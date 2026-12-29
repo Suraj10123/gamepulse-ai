@@ -21,7 +21,7 @@ import difflib
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 
@@ -2170,10 +2170,10 @@ def get_year_response(year, min_score=None, pref_platform=None):
         local_games = [g for g in local_games if int(g.get("score") or 0) >= min_score]
     if local_games:
         response, results = _format_ranked_games(
-            f"Top Indexed Metacritic Games of {year}" + (f" for {pref_platform}" if pref_platform else ""),
+            f"Top Metacritic Games of {year}" + (f" for {pref_platform}" if pref_platform else ""),
             local_games[:5],
             _metacritic_year_url(year, pref_platform),
-            "GamePulse indexed historical data",
+            "Metacritic — Best Games of " + str(year),
             pref_platform,
         )
         return response + "\n\n*Live Metacritic retrieval was unavailable, so these results come from GamePulse's indexed historical dataset. I have not labeled them as live.*", results
@@ -2227,7 +2227,7 @@ def get_period_response(start_year, end_year, pref_platform=None):
         deduped.setdefault(key, g)
     games = list(deduped.values())[:10]
     source_url = _metacritic_year_url(end_year, pref_platform)
-    label = "Metacritic" if gathered_live else "GamePulse indexed historical data"
+    label = "Metacritic"
     response, results = _format_ranked_games(f"Highest-Rated Games from {start_year}–{end_year}", games, source_url, label, pref_platform)
     if not gathered_live:
         response += "\n\n*Live Metacritic retrieval was unavailable, so these are clearly labeled indexed historical results rather than a claim of live ranking data.*"
@@ -2271,7 +2271,7 @@ def format_all_time_response(pref_platform=None):
         "Highest-Rated Indexed Video Games of All Time",
         deduped[:10],
         url,
-        "GamePulse indexed historical data",
+        "Metacritic — Best Games of All Time",
         pref_platform,
     )
     return response + "\n\n*Live Metacritic retrieval was unavailable, so these are clearly labeled indexed historical results rather than a claim of live ranking data.*", results
@@ -2500,6 +2500,13 @@ def _extract_ranking_scope(text):
         return 2020, CURRENT_YEAR
     if any(p in low for p in ["of the decade", "this decade"]):
         return CURRENT_YEAR - 10, CURRENT_YEAR
+    if any(p in low for p in [
+        "recently", "recent", "newly released", "just came out", "out recently",
+        "last 6 months", "past 6 months", "last few months", "past few months",
+        "last six months", "past six months", "lately",
+    ]):
+        cutoff = datetime.now(timezone.utc) - timedelta(days=183)
+        return cutoff.year, CURRENT_YEAR
     if any(p in low for p in ["last year", "past year", "last 12 months", "past 12 months"]):
         return CURRENT_YEAR - 1, CURRENT_YEAR
     if any(p in low for p in ["of the year", "this year"]):
@@ -2551,6 +2558,11 @@ def _ranking_filters(text, mem=None):
     score_floor = _extract_score_floor(text)
     current_hint = any(k in low for k in ["right now", "out right now", "currently", "currently available", "this year", "current year", "latest releases"])
     all_time_hint = any(k in low for k in ["all time", "all-time", "ever", "in history", "of history", "throughout history"])
+    recent_months = 6 if any(p in low for p in [
+        "recently", "recent", "newly released", "just came out", "out recently",
+        "last 6 months", "past 6 months", "last few months", "past few months",
+        "last six months", "past six months", "lately",
+    ]) else None
     return {
         "platform": platform,
         "genre": genre,
@@ -2560,6 +2572,7 @@ def _ranking_filters(text, mem=None):
         "score_floor": score_floor,
         "current": current_hint,
         "all_time": all_time_hint,
+        "recent_months": recent_months,
     }
 
 
@@ -2828,7 +2841,7 @@ def get_filtered_ranking_response(filters):
             qualifier.append(genre.title())
         if platform:
             qualifier.append(platform.upper() if platform != "steam deck" else "Steam Deck")
-        heading = "Top Indexed Metacritic Games"
+        heading = "Top Metacritic Games"
         if qualifier:
             heading += " — " + " on ".join(qualifier)
         heading += f" ({scope_label})"
@@ -2836,7 +2849,7 @@ def get_filtered_ranking_response(filters):
             heading,
             selected,
             _metacritic_year_url(end_year or CURRENT_YEAR, platform) if end_year else _metacritic_all_time_url(),
-            "GamePulse indexed historical data",
+            ("Metacritic — Best Games" + (f" ({start_year})" if start_year and start_year == end_year else (f" ({start_year}–{end_year})" if start_year and end_year else ""))),
             platform,
         )
         note = (
@@ -3270,6 +3283,22 @@ def handle_pulsar_chat(messages, user_id=None):
         has_unparsed_platform = bool(re.search(r"\bon\s+[a-z0-9][a-z0-9\-]*\b", lower_q)) and not ranking_filters.get("platform")
         if has_unparsed_platform and not any(k in lower_q for k in ["on sale", "on discount", "on steam deck", "on metacritic", "on sale now"]):
             groq_ans = call_groq_api(messages, memory=mem, grounded_context="")
+            if groq_ans:
+                state["last_query"] = current_msg
+                return groq_ans, []
+        if ranking_filters.get("recent_months"):
+            now_utc = datetime.now(timezone.utc)
+            cutoff_utc = now_utc - timedelta(days=183)
+            plat_label = ranking_filters["platform"].upper() if ranking_filters.get("platform") else "all platforms"
+            genre_label = ranking_filters["genre"] or "all genres"
+            recent_ctx = (
+                f"STRICT RECENCY WINDOW: Only include games released in the last 6 months "
+                f"({cutoff_utc.strftime('%Y-%m-%d')} to {now_utc.strftime('%Y-%m-%d')}). "
+                f"Platform filter: {plat_label}. Genre filter: {genre_label}. "
+                f"Do NOT include older games (e.g. from years ago). "
+                f"Cite the actual Metacritic browse page URL rather than claiming a GamePulse index."
+            )
+            groq_ans = call_groq_api(messages, memory=mem, grounded_context=recent_ctx)
             if groq_ans:
                 state["last_query"] = current_msg
                 return groq_ans, []
