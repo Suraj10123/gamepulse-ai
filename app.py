@@ -349,6 +349,8 @@ FEEDS = [
     {"url": "https://feeds.ign.com/ign/reviews", "source": "IGN", "default_cat": "REVIEW"},
     {"url": "https://www.gamespot.com/feeds/reviews/", "source": "GameSpot", "default_cat": "REVIEW"},
     {"url": "https://www.eurogamer.net/feed/reviews", "source": "Eurogamer", "default_cat": "REVIEW"},
+    {"url": "https://www.gematsu.com/feed", "source": "Gematsu", "default_cat": "TRAILER"},
+    {"url": "https://www.gamespot.com/feeds/game-news/", "source": "GameSpot", "default_cat": "INDUSTRY"},
     {"url": "https://www.pcgamer.com/rss/", "source": "PC Gamer", "default_cat": "UPDATE"},
     {"url": "https://www.rockpapershotgun.com/feed", "source": "Rock Paper Shotgun", "default_cat": "UPDATE"},
     {"url": "https://www.polygon.com/rss/index.xml", "source": "Polygon", "default_cat": "INDUSTRY"},
@@ -362,8 +364,11 @@ DEAL_TERMS = [
 ]
 
 TRAILER_TERMS = [
-    "trailer", "gameplay reveal", "teaser", "gameplay footage", "reveal trailer",
-    "launch trailer", "first look", "announcement trailer",
+    "trailer", "trailers", "gameplay reveal", "teaser", "teased", "gameplay footage",
+    "reveal trailer", "launch trailer", "story trailer", "overview trailer",
+    "gameplay trailer", "announcement trailer", "first look", "reveal", "revealed",
+    "announcement", "announced", "world premiere", "showcase", "state of play",
+    "nintendo direct", "cinematic", "debut",
 ]
 
 UPDATE_TERMS = [
@@ -442,7 +447,7 @@ def run_news_aggregation():
                 items = root.findall(".//atom:entry", ns)
 
             records = []
-            for item in items[:10]:
+            for item in items[:20]:
                 title_elem = item.find("title")
                 link_elem = item.find("link")
                 pub_elem = next(
@@ -1438,23 +1443,53 @@ METACRITIC_DNS_LOCK = threading.RLock()
 METACRITIC_DNS_TTL = 300
 
 PLATFORM_ALIASES = {
-    "pc": ["pc", "steam", "windows"],
+    "steam deck": ["steam deck"],
+    "switch 2": ["switch 2", "nintendo switch 2"],
+    "switch": ["switch", "nintendo switch"],
     "ps5": ["ps5", "playstation 5"],
     "ps4": ["ps4", "playstation 4"],
+    "ps3": ["ps3", "playstation 3"],
+    "ps2": ["ps2", "playstation 2"],
+    "ps1": ["ps1", "psx", "playstation 1", "original playstation"],
+    "ps vita": ["ps vita", "vita"],
+    "psp": ["psp", "playstation portable"],
+    "xbox 360": ["xbox 360", "x360"],
     "xbox": ["xbox", "xbox series", "series x", "series s", "xbox one"],
-    "switch": ["switch", "nintendo switch", "switch 2"],
-    "steam deck": ["steam deck"],
+    "n64": ["n64", "nintendo 64"],
+    "gamecube": ["gamecube", "ngc"],
+    "wii u": ["wii u"],
+    "wii": ["wii"],
+    "snes": ["snes", "super nintendo"],
+    "gba": ["gba", "game boy advance"],
+    "3ds": ["3ds", "nintendo 3ds"],
+    "ds": ["nintendo ds"],
+    "dreamcast": ["dreamcast"],
+    "pc": ["pc", "steam", "windows"],
 }
 
 METACRITIC_PLATFORM_SLUGS = {
     "pc": "pc",
-    "ps5": "playstation",
+    "steam deck": "pc",
+    "ps5": "ps5",
     "ps4": "ps4",
-    "xbox": "xboxone",
+    "ps3": "ps3",
+    "ps2": "ps2",
+    "ps1": "playstation",
+    "ps vita": "vita",
+    "psp": "psp",
+    "xbox 360": "xbox360",
+    "xbox": "xbox-series-x",
+    "switch 2": "nintendo-switch-2",
     "switch": "switch",
     "dreamcast": "dreamcast",
     "n64": "n64",
     "gamecube": "gamecube",
+    "wii u": "wii-u",
+    "wii": "wii",
+    "snes": "snes",
+    "gba": "game-boy-advance",
+    "3ds": "3ds",
+    "ds": "ds",
     "wii": "wii",
 }
 
@@ -1697,7 +1732,9 @@ def _metacritic_all_time_url():
 
 
 def _metacritic_game_url(title):
-    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    import unicodedata
+    ascii_title = unicodedata.normalize("NFKD", title or "").encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_title.lower()).strip("-")
     return f"https://www.metacritic.com/game/{slug}/"
 
 
@@ -2076,7 +2113,8 @@ def _format_ranked_games(title, games, source_url, source_label, pref_platform=N
         year = g.get("year") or local.get("year") or ""
         desc = g.get("desc") or local.get("desc") or ""
         label = f"{i}. " if numbered else ""
-        lines.append(f"**{label}{g['title']}** — **Metacritic {g['score']}/100**")
+        mc_url = _metacritic_game_url(g['title'])
+        lines.append(f"{label}[**{g['title']}**]({mc_url}) — **Metacritic {g['score']}/100**")
         if year:
             lines.append(f"- **Year:** {year}")
         if platforms:
@@ -2458,6 +2496,12 @@ def _extract_ranking_scope(text):
     relative = _extract_relative_period(low)
     if relative:
         return relative
+    if any(p in low for p in ["of the generation", "this generation", "current generation", "current gen"]):
+        return 2020, CURRENT_YEAR
+    if any(p in low for p in ["of the decade", "this decade"]):
+        return CURRENT_YEAR - 10, CURRENT_YEAR
+    if any(p in low for p in ["of the year", "this year"]):
+        return CURRENT_YEAR, CURRENT_YEAR
     m = re.search(r"\b(?:the\s+)?((?:19|20)?\d{2})s\b", low)
     if m:
         token = m.group(1)
@@ -2481,8 +2525,10 @@ def _is_ranking_intent(text):
     ]):
         return True
     scope_words = any(k in low for k in [
-        "on switch", "on pc", "on ps5", "on xbox", "platformers", "rpg", "fps", "horror", "racing",
-        "last decade", "past decade", "previous decade", "last ten years", "past ten years", "last ", "past ",
+        "on switch 2", "switch 2", "on switch", "on pc", "on ps5", "on xbox", "platformer", "platformers",
+        "jrpg", "jrpgs", "rpg", "fps", "horror", "racing", "last decade", "past decade", "previous decade",
+        "of the decade", "of the generation", "this generation", "current generation", "of the year",
+        "last ten years", "past ten years", "last ", "past ",
         "from 19", "from 20", "between 19", "between 20", "in the 19", "in the 20", "this year",
         "right now", "currently",
     ])
@@ -2943,7 +2989,8 @@ def _recommend_from_preferences(text, mem):
             continue
         seen.add(g["title"].lower())
         i = len(results) + 1
-        lines.append(f"**{i}. {g['title']}** — **Metacritic {g['score']}**")
+        mc_url = _metacritic_game_url(g['title'])
+        lines.append(f"{i}. [**{g['title']}**]({mc_url}) — **Metacritic {g['score']}/100**")
         lines.append(f"- **Genre:** {arch['title']}")
         lines.append(f"- **Platforms:** {', '.join(g['platforms'])}")
         lines.append(f"- {g['desc']}")
@@ -2957,7 +3004,7 @@ def _recommend_from_preferences(text, mem):
 
 def _game_response(game, user_text, session_memory):
     title = game["title"]
-    lines = [f"🎮 **{title}**", ""]
+    lines = [f"🎮 [**{title}**]({_metacritic_game_url(title)})", ""]
     lines.append(f"- **Metacritic:** **{game.get('score', 'N/A')}/100**")
     lines.append(f"- **Release year:** {game.get('year', 'N/A')}")
     lines.append(f"- **Platforms:** {game.get('platforms', 'N/A')}")
@@ -3001,13 +3048,16 @@ def call_groq_api(messages, memory=None, grounded_context=""):
     try:
         url = "https://api.groq.com/openai/v1/chat/completions"
         system_prompt = (
-            "You are Pulsar, a gaming-only AI concierge. Answer naturally and quickly. "
-            "Do not invent Metacritic scores, review dates, release dates, platforms, games, or citations. "
-            "When the supplied facts do not support a claim, say that the data is unavailable rather than guessing. "
-            "Use the supplied grounded context as the factual source of truth. User preferences are session-scoped. "
-            "You may provide general gaming explanations, but never present uncertain specifics as fact. "
-            "Do not repeat the same response verbatim when a follow-up changes the question. "
-            "Be concise unless the user asks for detail. Use Markdown.\n\n"
+            "You are Pulsar, a gaming-focused AI concierge. Answer clearly, concisely, and accurately using Markdown. "
+            "Cover any platform, genre, developer, publisher, release year, decade, or console generation the user asks about. "
+            "When GROUNDED DATA is provided, treat it as the primary source of truth. "
+            "When GROUNDED DATA does not cover the exact filter (such as developer/publisher metadata, niche genres, or retro platforms), "
+            "answer accurately using established video game knowledge and briefly note that the response uses general knowledge rather than live Metacritic retrieval. "
+            "Hyperlink every game title you recommend or list directly to its Metacritic page using lowercase hyphenated slugs with no accents or punctuation: "
+            "[**Game Title**](https://www.metacritic.com/game/game-title/). "
+            "Never fabricate an exact Metacritic score if you are not confident; instead link the Metacritic page and say 'check Metacritic for live score'. "
+            "Include developer/publisher, release year, platforms, and genre when relevant. "
+            "User preferences are session-scoped. Do not repeat yourself verbatim on follow-ups.\n\n"
             f"SESSION MEMORY:\n{_memory_summary(memory or {})}\n\n"
             f"GROUNDED DATA:\n{grounded_context[:12000]}"
         )
@@ -3032,7 +3082,7 @@ def call_groq_api(messages, memory=None, grounded_context=""):
                 "User-Agent": "GamePulseAI/4.0",
             },
         )
-        with urllib.request.urlopen(req, timeout=2.2) as response:
+        with urllib.request.urlopen(req, timeout=8.0) as response:
             data = json.loads(response.read().decode("utf-8"))
         reply = data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
         return reply or None
@@ -3071,8 +3121,13 @@ def handle_pulsar_chat(messages, user_id=None):
         return f"🧠 **What Pulsar remembers in this session**\n\n{_memory_summary(mem)}", []
 
     explicit_remember = any(k in lower_q for k in ["remember that", "remember i", "remember my"])
-    query_markers = ["best", "top", "recommend", "recommendation", "what", "which", "review", "score", "compare", "versus", " vs ", "latest", "news", "rank", "games like", "what should i play"]
-    memory_only = not any(k in lower_q for k in query_markers)
+    query_markers = [
+        "best", "top", "recommend", "recommendation", "suggest", "similar", "like it",
+        "like this", "what", "which", "who", "when", "where", "how", "any ", "review",
+        "score", "compare", "versus", " vs ", "latest", "news", "rank", "games like",
+        "what should i play", "find me", "give me", "show me", "looking for", "last ",
+    ]
+    memory_only = ("?" not in current_msg) and not any(k in lower_q for k in query_markers)
     if explicit_remember and changes and memory_only:
         return f"💾 **Saved for this Pulsar session.**\n\n{_memory_summary(mem)}", []
     if changes and memory_only:
@@ -3122,10 +3177,35 @@ def handle_pulsar_chat(messages, user_id=None):
             state["last_results"] = results
             return reply, results
 
+    is_dev_pub_query = any(k in lower_q for k in [
+        "developer", "developed by", "publisher", "published by", "studio", "made by",
+        "fromsoftware", "from software", "nintendo", "capcom", "atlus", "larian", "supergiant",
+        "rockstar", "naughty dog", "insomniac", "santa monica", "cd projekt", "square enix",
+        "bandai namco", "konami", "sega", "bethesda", "valve", "blizzard", "ubisoft", "devolver",
+    ])
+    if is_dev_pub_query:
+        grounded_ctx = ""
+        try:
+            ranking_filters = _ranking_filters(current_msg, mem)
+            cand_reply, _ = get_filtered_ranking_response(ranking_filters)
+            if cand_reply:
+                grounded_ctx = cand_reply
+        except Exception:
+            pass
+        groq_ans = call_groq_api(messages, memory=mem, grounded_context=grounded_ctx)
+        if groq_ans:
+            state["last_query"] = current_msg
+            return groq_ans, []
+
     if _is_ranking_intent(current_msg):
         ranking_filters = _ranking_filters(current_msg, mem)
         if not any(k in lower_q for k in ["games like", "similar to", "fans of"]):
             reply, results = get_filtered_ranking_response(ranking_filters)
+            if not results:
+                groq_ans = call_groq_api(messages, memory=mem, grounded_context=reply)
+                if groq_ans:
+                    state["last_query"] = current_msg
+                    return groq_ans, []
             state["last_results"] = results
             state["last_query"] = current_msg
             return reply, results
@@ -3140,9 +3220,13 @@ def handle_pulsar_chat(messages, user_id=None):
 
     if game:
         if any(term in lower_q for term in ["developer", "developed", "publisher", "release date", "when did", "who made"]):
+            grounded_game, _ = _game_response(game, current_msg, mem)
+            groq_ans = call_groq_api(messages, memory=mem, grounded_context=grounded_game)
+            if groq_ans:
+                return groq_ans, [game["title"]]
             return (
-                f"I have the verified indexed facts for **{game['title']}** — its Metacritic score, year, platforms, genre, and overview — "
-                "but developer/publisher metadata is not present in my grounded record, so I won't guess. "
+                f"I have the verified indexed facts for [**{game['title']}**]({_metacritic_game_url(game['title'])}) — its Metacritic score, year, platforms, genre, and overview — "
+                "but developer/publisher metadata is not present in my offline record, so I won't guess. "
                 f"[Open its Metacritic page]({_metacritic_game_url(game['title'])}) for the authoritative details.",
                 [game["title"]],
             )
