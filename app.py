@@ -2500,6 +2500,8 @@ def _extract_ranking_scope(text):
         return 2020, CURRENT_YEAR
     if any(p in low for p in ["of the decade", "this decade"]):
         return CURRENT_YEAR - 10, CURRENT_YEAR
+    if any(p in low for p in ["last year", "past year", "last 12 months", "past 12 months"]):
+        return CURRENT_YEAR - 1, CURRENT_YEAR
     if any(p in low for p in ["of the year", "this year"]):
         return CURRENT_YEAR, CURRENT_YEAR
     m = re.search(r"\b(?:the\s+)?((?:19|20)?\d{2})s\b", low)
@@ -3235,7 +3237,42 @@ def handle_pulsar_chat(messages, user_id=None):
         return reply, results
 
     if any(k in lower_q for k in ["recommend", "recommendations", "what should i play", "suggest a game", "games like", "similar to", "i like"]):
+        explicit_platform = _extract_platform(current_msg)
+        year_scope = _extract_ranking_scope(current_msg)
         reply, results = _recommend_from_preferences(current_msg, mem)
+        if explicit_platform or year_scope:
+            constraint_parts = []
+            if explicit_platform:
+                constraint_parts.append(f"platform={explicit_platform.upper()}")
+            if year_scope:
+                sy, ey = year_scope
+                constraint_parts.append(f"release_window={sy}-{ey}" if sy != ey else f"release_year={sy}")
+            constraint_note = (
+                "STRICT CONSTRAINTS FROM USER: " + ", ".join(constraint_parts)
+                + ". Only recommend games that actually satisfy ALL of these constraints "
+                + "(do NOT list games exclusive to other platforms or released outside this window). "
+                + "Use the archetype hints below only for style/taste inspiration.\n\n"
+                + (reply or "")
+            )
+            groq_ans = call_groq_api(messages, memory=mem, grounded_context=constraint_note)
+            if groq_ans:
+                state["last_query"] = current_msg
+                return groq_ans, []
+            # Honest fallback banner when Groq is unavailable/offline
+            if reply:
+                caveat_bits = []
+                if explicit_platform:
+                    caveat_bits.append(f"**{explicit_platform.upper()}** availability")
+                if year_scope:
+                    sy, ey = year_scope
+                    caveat_bits.append(f"the **{sy}–{ey}** release window" if sy != ey else f"**{sy}** release date")
+                caveat = (
+                    f"> *Note: Live AI verification wasn't available, so {' and '.join(caveat_bits)} "
+                    f"could not be strictly verified against the local archetype list below. "
+                    f"Here are the closest genre matches:*\n\n"
+                )
+                state["last_results"] = results
+                return caveat + reply, results
         if not reply:
             reply, results = _general_recommendations(current_msg, mem)
         if reply:
