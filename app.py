@@ -31,7 +31,7 @@ socket.setdefaulttimeout(5.0)
 PORT = int(os.environ.get("PORT", 10000))
 DB_PATH = os.environ.get("DB_PATH", "gamepulse.db")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip()
 CURRENT_YEAR = datetime.now(timezone.utc).year
 
 # ---------------------------------------------------------------------------
@@ -3105,26 +3105,46 @@ def call_groq_api(messages, memory=None, grounded_context=""):
             if role not in {"user", "assistant"}:
                 continue
             groq_messages.append({"role": role, "content": str(m.get("content", ""))[:5000]})
-        payload = {
-            "model": GROQ_MODEL,
-            "messages": groq_messages,
-            "temperature": 0.2,
-            "max_tokens": 650,
-        }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {GROQ_API_KEY}",
-                "Content-Type": "application/json",
-                "User-Agent": "GamePulseAI/4.0",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=8.0) as response:
-            data = json.loads(response.read().decode("utf-8"))
-        reply = data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
-        return reply or None
-    except Exception:
+        models_to_try = []
+        for m in [GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b"]:
+            if m and m not in models_to_try:
+                models_to_try.append(m)
+        for model_name in models_to_try:
+            try:
+                payload = {
+                    "model": model_name,
+                    "messages": groq_messages,
+                    "temperature": 0.2,
+                    "max_tokens": 650,
+                }
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {GROQ_API_KEY}",
+                        "Content-Type": "application/json",
+                        "User-Agent": "GamePulseAI/4.0",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=10.0) as response:
+                    data = json.loads(response.read().decode("utf-8"))
+                reply = data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
+                if reply:
+                    return reply
+            except urllib.error.HTTPError as e:
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", errors="ignore")[:220]
+                except Exception:
+                    pass
+                print(f"[Groq HTTP {e.code}] model={model_name} {err_body}", flush=True)
+                if e.code in (401, 403):
+                    return None
+            except Exception as e:
+                print(f"[Groq Error] model={model_name} {e}", flush=True)
+        return None
+    except Exception as e:
+        print(f"[Groq Error] {e}", flush=True)
         return None
 
 
