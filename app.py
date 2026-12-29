@@ -3199,9 +3199,64 @@ def handle_pulsar_chat(messages, user_id=None):
             state["last_query"] = current_msg
             return groq_ans, []
 
+    is_taste_or_sim_query = any(k in lower_q for k in [
+        "games like", "similar to", "fans of", "if i like", "if i liked", "if i love",
+        "if i loved", "if i enjoyed", "like it", "like that", "i like ", "i liked ",
+        "i love ", "i loved ", "i enjoyed ",
+    ])
+    # Route recommendation / taste / similarity queries straight to Groq (with local context)
+    if is_taste_or_sim_query and (("?" in current_msg) or any(k in lower_q for k in [
+        "best", "top", "recommend", "suggest", "any ", "what ", "which ", "find ", "give me ", "show me ",
+        "games like", "similar to", "fans of", "if i like", "if i liked", "if i love", "if i loved", "if i enjoyed",
+    ])):
+        explicit_platform = _extract_platform(current_msg)
+        year_scope = _extract_ranking_scope(current_msg)
+        local_reply, local_results = _recommend_from_preferences(current_msg, mem)
+        constraint_parts = []
+        if explicit_platform:
+            constraint_parts.append(f"platform={explicit_platform.upper()}")
+        if year_scope:
+            sy, ey = year_scope
+            constraint_parts.append(f"release_window={sy}-{ey}" if sy != ey else f"release_year={sy}")
+        ctx_parts = []
+        if constraint_parts:
+            ctx_parts.append(
+                "STRICT CONSTRAINTS FROM USER: " + ", ".join(constraint_parts)
+                + ". Only recommend games that actually satisfy ALL of these constraints "
+                + "(do NOT list games exclusive to other platforms or released outside this window)."
+            )
+        if local_reply:
+            ctx_parts.append("Style/taste hints from local index (verify constraints strictly):\n\n" + local_reply)
+        groq_ans = call_groq_api(messages, memory=mem, grounded_context="\n\n".join(ctx_parts))
+        if groq_ans:
+            state["last_query"] = current_msg
+            return groq_ans, []
+        if local_reply:
+            caveat = ""
+            if explicit_platform or year_scope:
+                bits = []
+                if explicit_platform:
+                    bits.append(f"**{explicit_platform.upper()}** availability")
+                if year_scope:
+                    sy, ey = year_scope
+                    bits.append(f"the **{sy}–{ey}** release window" if sy != ey else f"**{sy}** release date")
+                caveat = (
+                    f"> *Note: Live AI verification wasn't available, so {' and '.join(bits)} "
+                    f"could not be strictly verified locally. Here are the closest genre matches:*\n\n"
+                )
+            state["last_results"] = local_results
+            return caveat + local_reply, local_results
+
     if _is_ranking_intent(current_msg):
         ranking_filters = _ranking_filters(current_msg, mem)
-        if not any(k in lower_q for k in ["games like", "similar to", "fans of"]):
+        # If the user wrote "on <platform>" with a typo (e.g. "on pss3") that didn't parse, let Groq read the typo cleanly
+        has_unparsed_platform = bool(re.search(r"\bon\s+[a-z0-9][a-z0-9\-]*\b", lower_q)) and not ranking_filters.get("platform")
+        if has_unparsed_platform and not any(k in lower_q for k in ["on sale", "on discount", "on steam deck", "on metacritic", "on sale now"]):
+            groq_ans = call_groq_api(messages, memory=mem, grounded_context="")
+            if groq_ans:
+                state["last_query"] = current_msg
+                return groq_ans, []
+        if not is_taste_or_sim_query:
             reply, results = get_filtered_ranking_response(ranking_filters)
             if not results:
                 groq_ans = call_groq_api(messages, memory=mem, grounded_context=reply)
