@@ -2,3 +2,7 @@
 gaming_news.db
 __pycache__/
 *.pyc
+.env
+.env.txt
+*.db
+__pycache__/

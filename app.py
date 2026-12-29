@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 GamePulse AI — Live Video Game News Digest, Review Aggregator & Pulsar AI Concierge
-Zero external Python dependencies (Standard Library Only: http.server, socketserver, urllib, sqlite3, threading, socket, json, re, html, os, sys, xml, datetime, difflib)
+Zero external Python dependencies (Standard Library Only: http.server, socketserver, urllib, sqlite3, threading, socket, json, re, html, os, sys, xml, datetime, difflib, email.utils)
 """
 
 import os
@@ -18,6 +18,7 @@ import threading
 import re
 import html
 import difflib
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -33,285 +34,91 @@ GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
 CURRENT_YEAR = datetime.now(timezone.utc).year
 
+# ---------------------------------------------------------------------------
+# Date Normalization & Word-Boundary Matching Helpers
+# ---------------------------------------------------------------------------
+
+def normalize_published_date(raw_date):
+    """Normalize RFC 2822, Atom, or ISO date strings to UTC ISO 8601 (YYYY-MM-DDTHH:MM:SSZ)."""
+    if not raw_date:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    text = str(raw_date).strip()
+    if not text:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Try RFC 2822 first (e.g. "Tue, 06 Oct 2026 12:30:00 GMT" or "+0000")
+    try:
+        dt = parsedate_to_datetime(text)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        pass
+
+    # Try ISO 8601 (e.g. "2026-10-06T12:30:00Z" or "2026-10-06T12:30:00+02:00")
+    try:
+        iso_candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
+        dt = datetime.fromisoformat(iso_candidate)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        pass
+
+    # Try common fallback date formats
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(text[:19], fmt).replace(tzinfo=timezone.utc)
+            return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        except Exception:
+            continue
+
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _has_term(text, terms):
+    """Return True if any term matches on word boundaries (case-insensitive)."""
+    if not text or not terms:
+        return False
+    pattern = r"(?<![a-z0-9])(?:" + "|".join(re.escape(t) for t in terms) + r")(?![a-z0-9])"
+    return bool(re.search(pattern, text, re.IGNORECASE))
+
+
+# Known legacy placeholder seed links to purge from existing databases
+LEGACY_SEED_LINKS = (
+    "https://www.ign.com/articles/astro-bot-review",
+    "https://www.gamespot.com/reviews/metaphor-refantazio-review/",
+    "https://www.eurogamer.net/silent-hill-2-remake-review",
+    "https://www.polygon.com/reviews/fire-emblem-fortunes-weave-review",
+    "https://www.pcgamer.com/space-marine-2-review/",
+    "https://www.rockpapershotgun.com/black-myth-wukong-review",
+    "https://www.kotaku.com/balatro-review-poker-roguelike",
+    "https://www.destructoid.com/shadow-of-the-erdtree-review",
+    "https://news.blizzard.com/en-us/diablo4/vessel-of-hatred-patch-2-1",
+    "https://store.steampowered.com/news/app/553850/view/patch1002300",
+    "https://www.pathofexile.com/forum/view-thread/poe2-update-082",
+    "https://www.cyberpunk.net/en/news/50201/patch-2-2-notes",
+    "https://baldursgate3.game/news/patch-7-released",
+    "https://www.youtube.com/watch?v=gta6-trailer-2-official",
+    "https://www.youtube.com/watch?v=ghost-of-yotei-deep-dive",
+    "https://www.youtube.com/watch?v=doom-dark-ages-shield-saw",
+    "https://www.youtube.com/watch?v=monster-hunter-wilds-hunt",
+    "https://www.gamesindustry.biz/articles/ps5-pro-technical-analysis-pssr",
+    "https://www.theverge.com/games/nintendo-switch-2-hardware-specs-leak",
+    "https://www.unrealengine.com/blog/unreal-engine-5-5-released",
+    "https://insider-gaming.com/fromsoftware-new-sony-exclusive-ip/",
+    "https://www.videogameschronicle.com/news/resident-evil-9-leak-leon-setting/",
+    "https://www.windowscentral.com/gaming/xbox/xbox-portable-console-keenan",
+    "https://www.supergiantgames.com/blog/hades-ii-olympus-update",
+    "https://www.polygon.com/hollow-knight-silksong-development-status",
+    "https://www.rockpapershotgun.com/fallout-london-mod-update-102",
+)
+
 
 # ---------------------------------------------------------------------------
-# Seed Articles & Feeds
+# Database Initialization & Queries
 # ---------------------------------------------------------------------------
-
-SEED_ARTICLES = [
-    # REVIEWS (category: REVIEW)
-    {
-        "title": "Astro Bot Review: A Pure, Unadulterated Triumph of 3D Platforming",
-        "link": "https://www.ign.com/articles/astro-bot-review",
-        "published": "2026-10-05T09:30:00Z",
-        "summary": "Team ASOBI has crafted a modern PlayStation masterpiece. Every stage is brimming with DualSense haptic inventiveness, celebrating decades of iconic gaming history with razor-sharp platforming controls.",
-        "source": "IGN",
-        "category": "REVIEW",
-        "score": "94 Metacritic",
-        "image_url": "https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=600&q=80"
-    },
-    {
-        "title": "Metaphor: ReFantazio Review — Atlus's High-Fantasy Masterpiece",
-        "link": "https://www.gamespot.com/reviews/metaphor-refantazio-review/",
-        "published": "2026-10-05T08:15:00Z",
-        "summary": "From the creative minds behind Persona 3, 4, and 5 comes an epic royal tournament RPG combining real-time overworld slashing, intricate Archetype build crafting, and unforgettable political storytelling.",
-        "source": "GameSpot",
-        "category": "REVIEW",
-        "score": "93 Metacritic",
-        "image_url": "https://images.unsplash.com/photo-1538481199705-c710c4e965fc?w=600&q=80"
-    },
-    {
-        "title": "Silent Hill 2 Remake Review: Fog-Drenched Terror Reborn",
-        "link": "https://www.eurogamer.net/silent-hill-2-remake-review",
-        "published": "2026-10-04T16:45:00Z",
-        "summary": "Bloober Team pulls off the impossible. Reconstructed in Unreal Engine 5, this psychological horror descent captures James Sunderland's grief with haunting 3D audio, terrifying encounters, and respectful fidelity.",
-        "source": "Eurogamer",
-        "category": "REVIEW",
-        "score": "86 Metacritic",
-        "image_url": "https://images.unsplash.com/photo-1509198397868-475647b2a1e5?w=600&q=80"
-    },
-    {
-        "title": "Fire Emblem: Fortune's Weave Review — Tactical Brilliance on Switch 2",
-        "link": "https://www.polygon.com/reviews/fire-emblem-fortunes-weave-review",
-        "published": "2026-10-04T14:20:00Z",
-        "summary": "Intelligent Systems delivers a technical tour de force for Nintendo's new hardware. Featuring 60FPS fluid battles, weapon triangle strategy, and the emotional resonance of Three Houses.",
-        "source": "Polygon",
-        "category": "REVIEW",
-        "score": "88 Metacritic",
-        "image_url": "https://images.unsplash.com/photo-1563089145-599997674d42?w=600&q=80"
-    },
-    {
-        "title": "Warhammer 40,000: Space Marine 2 Review — Glorious Power Armor Carnage",
-        "link": "https://www.pcgamer.com/space-marine-2-review/",
-        "published": "2026-10-03T19:10:00Z",
-        "summary": "Saber Interactive's visceral horde-shooter channels the heavy, kinetic intensity of Gears of War. Holding back thousands of Tyranids with roaring chainswords and bolters is gaming bliss.",
-        "source": "PC Gamer",
-        "category": "REVIEW",
-        "score": "82 Metacritic",
-        "image_url": "https://images.unsplash.com/photo-1542751371-adc38448a05e?w=600&q=80"
-    },
-    {
-        "title": "Black Myth: Wukong Review — A Mythological Boss-Rush Spectacle",
-        "link": "https://www.rockpapershotgun.com/black-myth-wukong-review",
-        "published": "2026-10-03T12:00:00Z",
-        "summary": "Game Science's action RPG adaptation of Journey to the West shines with stunning visual fidelity, lightning-fast staff martial arts, and dozens of creative mythological boss battles.",
-        "source": "Rock Paper Shotgun",
-        "category": "REVIEW",
-        "score": "81 Metacritic",
-        "image_url": "https://images.unsplash.com/photo-1511512578047-dfb367046420?w=600&q=80"
-    },
-    {
-        "title": "Balatro Review: The Roguelike Poker Addiction of the Generation",
-        "link": "https://www.kotaku.com/balatro-review-poker-roguelike",
-        "published": "2026-10-02T15:00:00Z",
-        "summary": "LocalThunk's hypnotic deckbuilder turns traditional poker hands into exponential scoring cascades with game-breaking Jokers, celestial tarot cards, and hypnotic retro synth vibes.",
-        "source": "Kotaku",
-        "category": "REVIEW",
-        "score": "90 Metacritic",
-        "image_url": "https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?w=600&q=80"
-    },
-    {
-        "title": "Elden Ring: Shadow of the Erdtree Review — FromSoftware Outdoes Itself",
-        "link": "https://www.destructoid.com/shadow-of-the-erdtree-review",
-        "published": "2026-10-01T11:00:00Z",
-        "summary": "A massive, labyrinthine Realm of Shadow that dwarfs entire standalone games. With 8 distinct new weapon archetypes and punishing, awe-inspiring bosses, it is an essential triumph.",
-        "source": "Destructoid",
-        "category": "REVIEW",
-        "score": "95 Metacritic",
-        "image_url": "https://images.unsplash.com/photo-1579373903781-fd5c0c30c4cd?w=600&q=80"
-    },
-
-    # PATCHES & EXPANSIONS (category: UPDATE)
-    {
-        "title": "Diablo IV: Vessel of Hatred Major Balance Patch 2.1 Live Notes",
-        "link": "https://news.blizzard.com/en-us/diablo4/vessel-of-hatred-patch-2-1",
-        "published": "2026-10-05T11:00:00Z",
-        "summary": "Blizzard balances the new Spiritborn martial arts class, increases Torment dungeon glyph experience rates, rebalances Runeword crafting costs, and optimizes Nahantu zone loading times.",
-        "source": "Blizzard Entertainment",
-        "category": "UPDATE",
-        "score": "Patch Notes",
-        "image_url": "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?w=600&q=80"
-    },
-    {
-        "title": "Helldivers 2 Patch 1.002.300: Heavy Armor Buffs & Galactic War Rebalance",
-        "link": "https://store.steampowered.com/news/app/553850/view/patch1002300",
-        "published": "2026-10-05T07:45:00Z",
-        "summary": "Arrowhead Studios delivers sweeping weapon buffs to energy weapons, recalibrates Automaton projectile accuracy, and introduces the new Orbital Napalm Barrage stratagem across Super Earth frontiers.",
-        "source": "PlayStation Studios",
-        "category": "UPDATE",
-        "score": "Update 1.02",
-        "image_url": "https://images.unsplash.com/photo-1534423861386-85a16f5d13fd?w=600&q=80"
-    },
-    {
-        "title": "Path of Exile 2: Beta Update 0.8.2 Adds Druid Form Synergies & Console Co-Op Tweaks",
-        "link": "https://www.pathofexile.com/forum/view-thread/poe2-update-082",
-        "published": "2026-10-04T18:00:00Z",
-        "summary": "Grinding Gear Games optimizes twin-stick controller navigation, refines dodge-roll invulnerability frames, and rolls out substantial skill-gem socket overhauls for Act 4 testing.",
-        "source": "Grinding Gear Games",
-        "category": "UPDATE",
-        "score": "Beta Patch",
-        "image_url": "https://images.unsplash.com/photo-1579783900882-c0d3dad7b119?w=600&q=80"
-    },
-    {
-        "title": "Cyberpunk 2077 Update 2.2 Rolls Out with Enhanced FSR 3.1 & PS5 Pro Support",
-        "link": "https://www.cyberpunk.net/en/news/50201/patch-2-2-notes",
-        "published": "2026-10-03T15:20:00Z",
-        "summary": "CD Projekt Red brings enhanced ray-tracing optimizations, fixes cyberware perk stacking quirks, and unlocks PSSR upscaling for PlayStation 5 Pro hardware in Night City.",
-        "source": "CD Projekt Red",
-        "category": "UPDATE",
-        "score": "Hotfix 2.2",
-        "image_url": "https://images.unsplash.com/photo-1542751110-97427bbecf20?w=600&q=80"
-    },
-    {
-        "title": "Baldur's Gate 3 Patch 7: Official Modding Toolkit & Evil Endings Deployed",
-        "link": "https://baldursgate3.game/news/patch-7-released",
-        "published": "2026-10-02T13:30:00Z",
-        "summary": "Larian Studios introduces the integrated cross-platform mod manager, cinematic evil epilogues for villainous playthroughs, and refined Honour Mode legendary actions.",
-        "source": "Larian Studios",
-        "category": "UPDATE",
-        "score": "Patch 7",
-        "image_url": "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?w=600&q=80"
-    },
-
-    # TRAILERS & REVEALS (category: TRAILER)
-    {
-        "title": "Grand Theft Auto VI Trailer 2 Breaks Records With Next-Gen Physics Showcase",
-        "link": "https://www.youtube.com/watch?v=gta6-trailer-2-official",
-        "published": "2026-10-05T10:00:00Z",
-        "summary": "Rockstar Games pulls back the curtain on Vice City's living ecosystem, showcasing dynamic weather storms, vehicular damage simulation, and seamless character swaps between Lucia and Jason.",
-        "source": "Rockstar Games",
-        "category": "TRAILER",
-        "score": "4K Trailer",
-        "image_url": "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?w=600&q=80"
-    },
-    {
-        "title": "Ghost of Yōtei 15-Minute Gameplay Deep Dive: Dual Stances & Ezo Wilderness",
-        "link": "https://www.youtube.com/watch?v=ghost-of-yotei-deep-dive",
-        "published": "2026-10-04T17:30:00Z",
-        "summary": "Sucker Punch reveals Atsu's journey around Mount Yōtei in 1603. Watch devastating dual-katana combos, grappling hook verticality, and firearms integrated into feudal Japanese combat.",
-        "source": "PlayStation",
-        "category": "TRAILER",
-        "score": "Gameplay Reveal",
-        "image_url": "https://images.unsplash.com/photo-1579783900882-c0d3dad7b119?w=600&q=80"
-    },
-    {
-        "title": "Doom: The Dark Ages Combat Showcase — Shield Saw & Flail Mayhem",
-        "link": "https://www.youtube.com/watch?v=doom-dark-ages-shield-saw",
-        "published": "2026-10-03T18:15:00Z",
-        "summary": "id Software unveils the visceral medieval prequel to Doom Eternal. Featuring the serrated Shield Saw that parries projectile attacks and giant Atlan mech brawls.",
-        "source": "Bethesda Softworks",
-        "category": "TRAILER",
-        "score": "Combat Reveal",
-        "image_url": "https://images.unsplash.com/photo-1542751371-adc38448a05e?w=600&q=80"
-    },
-    {
-        "title": "Monster Hunter Wilds: Scarlet Forest Ecosystem & Apex Monster Hunt",
-        "link": "https://www.youtube.com/watch?v=monster-hunter-wilds-hunt",
-        "published": "2026-10-02T14:40:00Z",
-        "summary": "Capcom shows off seamless riding mount transitions, active weather shifts from torrential downpour to lush sunshine, and dual-weapon hunting tactics.",
-        "source": "Capcom",
-        "category": "TRAILER",
-        "score": "Hunt Gameplay",
-        "image_url": "https://images.unsplash.com/photo-1538481199705-c710c4e965fc?w=600&q=80"
-    },
-
-    # INDUSTRY & STUDIOS (category: INDUSTRY)
-    {
-        "title": "PlayStation 5 Pro Global Launch: Technical Analysis of PSSR AI Upscaling",
-        "link": "https://www.gamesindustry.biz/articles/ps5-pro-technical-analysis-pssr",
-        "published": "2026-10-05T08:00:00Z",
-        "summary": "Digital Foundry and industry engineers test Sony's custom PlayStation Spectral Super Resolution machine learning chip, confirming native 4K clarity at locked 60FPS across 50+ enhanced titles.",
-        "source": "GamesIndustry.biz",
-        "category": "INDUSTRY",
-        "score": "Hardware Report",
-        "image_url": "https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?w=600&q=80"
-    },
-    {
-        "title": "Nintendo Switch 2 Developer Kits Reportedly Feature DLSS 3.5 & 12GB RAM",
-        "link": "https://www.theverge.com/games/nintendo-switch-2-hardware-specs-leak",
-        "published": "2026-10-04T12:15:00Z",
-        "summary": "Studio sources detail Nintendo's next-generation hybrid console architecture, confirming backward compatibility support for original Switch game cartridges and enhanced HDR dock output.",
-        "source": "The Verge",
-        "category": "INDUSTRY",
-        "score": "Tech Insight",
-        "image_url": "https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=600&q=80"
-    },
-    {
-        "title": "Epic Games Reveals Unreal Engine 5.5: MegaLights & Nanite Skeletal Meshes",
-        "link": "https://www.unrealengine.com/blog/unreal-engine-5-5-released",
-        "published": "2026-10-03T16:00:00Z",
-        "summary": "The new iteration brings hundreds of movable cinematic lights rendering in real time with virtually zero performance penalty, empowering next-gen console and PC developers.",
-        "source": "Epic Games",
-        "category": "INDUSTRY",
-        "score": "Engine Roadmap",
-        "image_url": "https://images.unsplash.com/photo-1511512578047-dfb367046420?w=600&q=80"
-    },
-
-    # RUMORS & LEAKS (category: RUMOR)
-    {
-        "title": "Insider Report: FromSoftware Developing New Dark Fantasy IP With Sony",
-        "link": "https://insider-gaming.com/fromsoftware-new-sony-exclusive-ip/",
-        "published": "2026-10-05T06:30:00Z",
-        "summary": "Credible industry insiders report that Hidetaka Miyazaki is directing a brand new dark gothic action RPG engineered exclusively for PlayStation 5 hardware.",
-        "source": "Insider Gaming",
-        "category": "RUMOR",
-        "score": "Insider Leak",
-        "image_url": "https://images.unsplash.com/photo-1509198397868-475647b2a1e5?w=600&q=80"
-    },
-    {
-        "title": "Capcom Datamine Points to Resident Evil 9 Starring Leon Kennedy in Open Island Setting",
-        "link": "https://www.videogameschronicle.com/news/resident-evil-9-leak-leon-setting/",
-        "published": "2026-10-04T11:45:00Z",
-        "summary": "Leaked development documents indicate Resident Evil 9 features an ominous Southeast Asian archipelago setting with third-person and first-person perspective toggles.",
-        "source": "VGC",
-        "category": "RUMOR",
-        "score": "Datamine",
-        "image_url": "https://images.unsplash.com/photo-1579373903781-fd5c0c30c4cd?w=600&q=80"
-    },
-    {
-        "title": "Xbox Handheld Console Codenamed 'Keenan' Targeted for Late 2026 Reveal",
-        "link": "https://www.windowscentral.com/gaming/xbox/xbox-portable-console-keenan",
-        "published": "2026-10-03T13:20:00Z",
-        "summary": "Microsoft is actively engineering a native Windows handheld device with seamless Xbox Game Pass offline play and dedicated controller grip ergonomics.",
-        "source": "Windows Central",
-        "category": "RUMOR",
-        "score": "Supply Chain Leak",
-        "image_url": "https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?w=600&q=80"
-    },
-
-    # INDIE & MODS (category: INDIE)
-    {
-        "title": "Hades II Early Access Major Content Pack: Olympus Heights & New Boons",
-        "link": "https://www.supergiantgames.com/blog/hades-ii-olympus-update",
-        "published": "2026-10-05T09:00:00Z",
-        "summary": "Supergiant Games expands Melinoë's journey with a complete mountain realm, Apollo and Hera duo boons, and weapon aspect enchantments.",
-        "source": "Supergiant Games",
-        "category": "INDIE",
-        "score": "Early Access",
-        "image_url": "https://images.unsplash.com/photo-1511512578047-dfb367046420?w=600&q=80"
-    },
-    {
-        "title": "Silksong Community Spotlight: Team Cherry Reassures Fans As Polish Continues",
-        "link": "https://www.polygon.com/hollow-knight-silksong-development-status",
-        "published": "2026-10-04T15:10:00Z",
-        "summary": "Team Cherry playtesters confirm Hornet's acrobatic silk-weaving mechanics and expansive Pharloom kingdom have reached the final balancing phase.",
-        "source": "Polygon",
-        "category": "INDIE",
-        "score": "Spotlight",
-        "image_url": "https://images.unsplash.com/photo-1563089145-599997674d42?w=600&q=80"
-    },
-    {
-        "title": "Fallout: London Massive 1.02 Community Overhaul Fixes Quests and Adds Weapons",
-        "link": "https://www.rockpapershotgun.com/fallout-london-mod-update-102",
-        "published": "2026-10-03T10:00:00Z",
-        "summary": "Team FOLON's colossal total conversion mod receives sweeping performance optimizations, full voice acting touchups, and new Thames mutant encounters.",
-        "source": "Rock Paper Shotgun",
-        "category": "INDIE",
-        "score": "Total Conversion",
-        "image_url": "https://images.unsplash.com/photo-1534423861386-85a16f5d13fd?w=600&q=80"
-    }
-]
-
 
 def init_db():
     conn = sqlite3.connect(DB_PATH)
@@ -340,15 +147,20 @@ def init_db():
     """)
     conn.commit()
 
-    # 1. Clean up any existing misclassified deal/hardware/non-review articles in DB
+    # 1. Remove any legacy fake seeded articles so only real RSS articles show
+    placeholders = ",".join("?" for _ in LEGACY_SEED_LINKS)
+    cur.execute(f"DELETE FROM articles WHERE link IN ({placeholders})", LEGACY_SEED_LINKS)
+    cur.execute("DELETE FROM articles WHERE image_url LIKE 'https://images.unsplash.com/%' AND published LIKE '2026-10-0%'")
+
+    # 2. Clean up any existing misclassified deal/hardware/non-review articles in DB
     cur.execute("""
-        UPDATE articles 
+        UPDATE articles
         SET category = 'INDUSTRY', score = ''
         WHERE category = 'REVIEW' AND (
-            LOWER(title) LIKE '%prime day%' OR 
-            LOWER(title) LIKE '%deal%' OR 
-            LOWER(title) LIKE '%save %' OR 
-            LOWER(title) LIKE '%off %' OR 
+            LOWER(title) LIKE '%prime day%' OR
+            LOWER(title) LIKE '%deal%' OR
+            LOWER(title) LIKE '%save %' OR
+            LOWER(title) LIKE '%off %' OR
             LOWER(title) LIKE '%discount%' OR
             LOWER(title) LIKE '%price%' OR
             LOWER(title) LIKE '%screwdriver%' OR
@@ -360,59 +172,53 @@ def init_db():
             (LOWER(title) NOT LIKE '%review%' AND LOWER(title) NOT LIKE '%verdict%' AND LOWER(link) NOT LIKE '%review%')
         )
     """)
-    conn.commit()
 
-    # 2. Always ensure seed articles exist for all categories, especially valid reviews
-    for art in SEED_ARTICLES:
-        cur.execute("SELECT id FROM articles WHERE title = ? OR link = ?", (art["title"], art["link"]))
-        row = cur.fetchone()
-        if row:
-            if art["category"] == "REVIEW":
-                cur.execute("""
-                    UPDATE articles 
-                    SET category = ?, score = ?, summary = ?, source = ?
-                    WHERE id = ?
-                """, (art["category"], art.get("score", ""), art["summary"], art["source"], row[0]))
-        else:
-            cur.execute("""
-                INSERT OR IGNORE INTO articles (title, link, published, summary, source, category, score, image_url)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                art["title"],
-                art["link"],
-                art["published"],
-                art["summary"],
-                art["source"],
-                art["category"],
-                art.get("score", ""),
-                art.get("image_url", "")
-            ))
+    # 3. Normalize any existing RFC 2822 / non-ISO published timestamps and re-verify INDIE tags
+    cur.execute("SELECT id, title, summary, published, category FROM articles")
+    rows = cur.fetchall()
+    date_updates = []
+    indie_fixes = []
+    for row_id, title, summary, published, category in rows:
+        if published and not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", str(published).strip()):
+            date_updates.append((normalize_published_date(published), row_id))
+        if category == "INDIE":
+            reclassified = classify_content(title or "", summary or "", default_cat="INDUSTRY")
+            if reclassified != "INDIE":
+                indie_fixes.append((reclassified, row_id))
+
+    if date_updates:
+        cur.executemany("UPDATE articles SET published = ? WHERE id = ?", date_updates)
+    if indie_fixes:
+        cur.executemany("UPDATE articles SET category = ? WHERE id = ?", indie_fixes)
+
     conn.commit()
     conn.close()
+
 
 def get_articles(tag=None, search=None, limit=60):
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
-    
+
     query = "SELECT * FROM articles WHERE 1=1"
     params = []
-    
+
     if tag and tag.upper() != "ALL":
         query += " AND category = ?"
         params.append(tag.upper())
-        
+
     if search:
         query += " AND (title LIKE ? OR summary LIKE ?)"
         params.extend([f"%{search}%", f"%{search}%"])
-        
+
     query += " ORDER BY published DESC LIMIT ?"
     params.append(limit)
-    
+
     cur.execute(query, params)
     rows = cur.fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
 
 # ---------------------------------------------------------------------------
 # RSS Ingestion Pipeline
@@ -424,10 +230,12 @@ ARTICLE_IMAGE_CACHE_LOCK = threading.RLock()
 ARTICLE_IMAGE_CACHE_TTL = 24 * 60 * 60
 ARTICLE_IMAGE_NEGATIVE_TTL = 30 * 60
 
+
 class _ArticleImageParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.image = ""
+
     def handle_starttag(self, tag, attrs):
         if self.image or tag.lower() != "meta":
             return
@@ -446,11 +254,22 @@ def _extract_rss_image(item, base_url=""):
         url = elem.attrib.get("url") or elem.attrib.get("href") or (elem.text.strip() if elem.text else "")
         media_type = str(elem.attrib.get("type") or "").lower()
         if tag in {"thumbnail", "content", "enclosure", "image"} and url and (
-            tag in {"thumbnail", "image"} or media_type.startswith("image") or re.search(r"\.(?:jpg|jpeg|png|webp|gif)(?:[?#].*)?$", url, re.I)
+            tag in {"thumbnail", "image"}
+            or media_type.startswith("image")
+            or re.search(r"\.(?:jpg|jpeg|png|webp|gif)(?:[?#].*)?$", url, re.I)
         ):
             normalized = urllib.parse.urljoin(base_url, url)
             if normalized.startswith(("http://", "https://")):
                 return normalized
+    # Also check embedded <img> tags inside description/content HTML
+    for elem in list(item):
+        tag = elem.tag.rsplit("}", 1)[-1].lower()
+        if tag in {"description", "encoded", "content", "summary"} and elem.text:
+            m = re.search(r'<img[^>]+src=["\']([^"\']+)["\']', elem.text, re.I)
+            if m:
+                normalized = urllib.parse.urljoin(base_url, html.unescape(m.group(1).strip()))
+                if normalized.startswith(("http://", "https://")):
+                    return normalized
     return ""
 
 
@@ -475,7 +294,7 @@ def _fetch_article_og_image(article_url):
                 "Accept-Language": "en-US,en;q=0.9",
             },
         )
-        with urllib.request.urlopen(req, timeout=1.8) as response:
+        with urllib.request.urlopen(req, timeout=2.5) as response:
             raw = response.read(450_000)
         parser = _ArticleImageParser()
         parser.feed(raw.decode("utf-8", errors="ignore"))
@@ -508,8 +327,10 @@ def refresh_article_images(limit=120):
         conn.close()
     if not rows:
         return
+
     def resolve(row):
         return row[0], _fetch_article_og_image(row[1])
+
     updates = []
     with ThreadPoolExecutor(max_workers=min(8, len(rows))) as ex:
         for article_id, image_url in ex.map(resolve, rows):
@@ -523,6 +344,7 @@ def refresh_article_images(limit=120):
         finally:
             conn.close()
 
+
 FEEDS = [
     {"url": "https://feeds.ign.com/ign/reviews", "source": "IGN", "default_cat": "REVIEW"},
     {"url": "https://www.gamespot.com/feeds/reviews/", "source": "GameSpot", "default_cat": "REVIEW"},
@@ -530,41 +352,76 @@ FEEDS = [
     {"url": "https://www.pcgamer.com/rss/", "source": "PC Gamer", "default_cat": "UPDATE"},
     {"url": "https://www.rockpapershotgun.com/feed", "source": "Rock Paper Shotgun", "default_cat": "UPDATE"},
     {"url": "https://www.polygon.com/rss/index.xml", "source": "Polygon", "default_cat": "INDUSTRY"},
-    {"url": "https://insider-gaming.com/feed/", "source": "Insider Gaming", "default_cat": "RUMOR"}
+    {"url": "https://insider-gaming.com/feed/", "source": "Insider Gaming", "default_cat": "RUMOR"},
+]
+
+DEAL_TERMS = [
+    "prime day", "deal", "deals", "discount", "discounts", "discounted", "lowest price",
+    "price drop", "buying guide", "gift guide", "black friday", "cyber monday",
+    "soldering", "screwdriver", "lego", "board game", "on sale", "save up to",
+]
+
+TRAILER_TERMS = [
+    "trailer", "gameplay reveal", "teaser", "gameplay footage", "reveal trailer",
+    "launch trailer", "first look", "announcement trailer",
+]
+
+UPDATE_TERMS = [
+    "patch", "patch notes", "update", "hotfix", "expansion", "dlc", "changelog",
+    "balance update", "major update", "new season",
+]
+
+RUMOR_TERMS = [
+    "rumor", "rumour", "leak", "leaked", "reportedly", "insider", "datamine",
+    "datamined", "speculation",
+]
+
+INDIE_TERMS = [
+    "indie", "indie game", "indie games", "indie studio", "indie dev", "indie developer",
+    "indie hit", "indie rpg", "roguelite", "roguelike", "metroidvania", "deckbuilder",
+    "total conversion", "mod manager", "modding toolkit", "fan mod", "itch.io",
+    "solo dev", "solo developer",
+]
+
+REVIEW_TERMS = [
+    "review", "reviews", "verdict", "scored", "impressions", "metacritic", "opencritic",
+    "hands-on", "hands on",
+]
+
+INDUSTRY_TERMS = [
+    "sales", "financials", "layoffs", "acquisition", "acquired", "studio", "ceo",
+    "industry", "earnings", "revenue", "merger", "lawsuit",
 ]
 
 
 def classify_content(title, summary, default_cat="REVIEW"):
-    text = (title + " " + (summary or "")).lower()
-    
-    # Strictly exclude shopping deals, guides, and sales from reviews
-    if any(k in text for k in [
-        "prime day", "deal", "deals", "discount", "discounts", "save ", "lowest price", 
-        "off the", "% off", "buying guide", "gift guide", "black friday", "cyber monday", 
-        "soldering", "screwdriver", "lego", "board game"
-    ]):
+    text = f"{title or ''} {summary or ''}".lower()
+
+    # Strictly exclude shopping deals, guides, and sales from reviews (word-boundary safe)
+    if _has_term(text, DEAL_TERMS) or re.search(r"\b(?:save\s+\d+%|\d+%\s+off|off\s+the)\b", text, re.I):
         return "INDUSTRY"
-        
-    if any(k in text for k in ["trailer", "gameplay reveal", "teaser", "footage", "first look"]):
+
+    if _has_term(text, TRAILER_TERMS):
         return "TRAILER"
-    if any(k in text for k in ["patch", "update", "hotfix", "expansion", "dlc", "changelog", "notes"]):
+    if _has_term(text, UPDATE_TERMS):
         return "UPDATE"
-    if any(k in text for k in ["rumor", "leak", "reportedly", "insider", "datamine", "speculation"]):
+    if _has_term(text, RUMOR_TERMS):
         return "RUMOR"
-    if any(k in text for k in ["indie", "mod", "modding", "early access", "deckbuilder", "metroidvania"]):
+    if _has_term(text, INDIE_TERMS):
         return "INDIE"
-    if any(k in text for k in ["review", "verdict", "scored", "review:", "impressions", "metacritic", "opencritic"]):
+    if _has_term(text, REVIEW_TERMS):
         return "REVIEW"
-    if any(k in text for k in ["sales", "financials", "layoffs", "acquisition", "studio", "ceo", "industry"]):
+    if _has_term(text, INDUSTRY_TERMS):
         return "INDUSTRY"
-        
-    # If default_cat is REVIEW, only allow it if the title or text actually indicates a review
+
+    # If default_cat is REVIEW, only allow it if the text actually indicates a review
     if default_cat == "REVIEW":
-        if any(k in text for k in ["review", "verdict", "score", "impressions", "hands-on", "hands on"]) or re.search(r"\b(10/10|[1-9]\.[0-9]/10|[6-9][0-9]/100)\b", text):
+        if _has_term(text, REVIEW_TERMS) or re.search(r"\b(10/10|[1-9]\.[0-9]/10|[6-9][0-9]/100)\b", text):
             return "REVIEW"
         return "INDUSTRY"
-        
+
     return default_cat
+
 
 def run_news_aggregation():
     conn = sqlite3.connect(DB_PATH)
@@ -576,7 +433,7 @@ def run_news_aggregation():
                 feed["url"],
                 headers={"User-Agent": "GamePulseAI/4.0 (Gaming News Bot)"},
             )
-            with urllib.request.urlopen(req, timeout=3.5) as response:
+            with urllib.request.urlopen(req, timeout=4.0) as response:
                 xml_data = response.read()
             root = ET.fromstring(xml_data)
             items = root.findall(".//item")
@@ -585,13 +442,38 @@ def run_news_aggregation():
                 items = root.findall(".//atom:entry", ns)
 
             records = []
-            for item in items[:8]:
+            for item in items[:10]:
                 title_elem = item.find("title")
                 link_elem = item.find("link")
-                pub_elem = next((item.find(name) for name in ("pubDate", "published", "updated") if item.find(name) is not None), None)
-                desc_elem = next((item.find(name) for name in ("description", "summary") if item.find(name) is not None), None)
+                pub_elem = next(
+                    (
+                        item.find(name)
+                        for name in (
+                            "pubDate",
+                            "published",
+                            "updated",
+                            "{http://www.w3.org/2005/Atom}published",
+                            "{http://www.w3.org/2005/Atom}updated",
+                        )
+                        if item.find(name) is not None
+                    ),
+                    None,
+                )
+                desc_elem = next(
+                    (
+                        item.find(name)
+                        for name in (
+                            "description",
+                            "summary",
+                            "{http://www.w3.org/2005/Atom}summary",
+                            "{http://www.w3.org/2005/Atom}content",
+                        )
+                        if item.find(name) is not None
+                    ),
+                    None,
+                )
 
-                title = title_elem.text.strip() if title_elem is not None and title_elem.text else ""
+                title = html.unescape(title_elem.text.strip()) if title_elem is not None and title_elem.text else ""
                 if not title:
                     continue
                 link = link_elem.text.strip() if link_elem is not None and link_elem.text else ""
@@ -599,14 +481,19 @@ def run_news_aggregation():
                     link = link_elem.attrib["href"]
                 if not link:
                     continue
-                published = pub_elem.text.strip() if pub_elem is not None and pub_elem.text else datetime.now(timezone.utc).isoformat()
-                summary = desc_elem.text.strip() if desc_elem is not None and desc_elem.text else ""
-                summary = re.sub(r"<[^>]+>", "", summary)[:280]
+
+                raw_published = pub_elem.text.strip() if pub_elem is not None and pub_elem.text else ""
+                published = normalize_published_date(raw_published)
+
+                raw_summary = desc_elem.text.strip() if desc_elem is not None and desc_elem.text else ""
+                summary = html.unescape(re.sub(r"<[^>]+>", " ", raw_summary))
+                summary = re.sub(r"\s+", " ", summary).strip()[:280]
+
                 category = classify_content(title, summary, feed["default_cat"])
                 rss_image = _extract_rss_image(item, link)
 
                 score = ""
-                score_match = re.search(r"\b(10/10|[7-9]\.[0-9]/10|[7-9][0-9]/100)\b", title + " " + summary)
+                score_match = re.search(r"\b(10/10|[1-9]\.[0-9]/10|[6-9][0-9]/100)\b", title + " " + summary)
                 if score_match:
                     score = score_match.group(1)
                 elif category == "REVIEW":
@@ -626,7 +513,7 @@ def run_news_aggregation():
             missing = [r for r in records if r["image_url"] == DEFAULT_ARTICLE_IMAGE]
             if missing:
                 with ThreadPoolExecutor(max_workers=min(8, len(missing))) as ex:
-                    for record in ex.map(_resolve_article_image, missing):
+                    for _ in ex.map(_resolve_article_image, missing):
                         pass
 
             for record in records:
@@ -647,6 +534,7 @@ def run_news_aggregation():
         refresh_article_images(limit=120)
     except Exception:
         pass
+
 
 def start_metacritic_warmup():
     def warm():
@@ -677,8 +565,8 @@ def start_background_scheduler():
             except Exception:
                 pass
             time.sleep(300)
-            
-    t = threading.Thread(target=loop, daemon=True)
+
+    t = threading.Thread(target=loop, daemon=True, name="rss-aggregator")
     t.start()
 
 
@@ -948,9 +836,6 @@ ALL_YEARS_DATABASE = {
     ]
 }
 
-# ---------------------------------------------------------------------------
-# 32 Genre & Specific Game Archetypes
-# ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
 # 32 Genre & Specific Game Archetypes
@@ -1554,7 +1439,7 @@ METACRITIC_DNS_TTL = 300
 
 PLATFORM_ALIASES = {
     "pc": ["pc", "steam", "windows"],
-    "ps5": ["ps5", "playstation 5", "playstation 5"],
+    "ps5": ["ps5", "playstation 5"],
     "ps4": ["ps4", "playstation 4"],
     "xbox": ["xbox", "xbox series", "series x", "series s", "xbox one"],
     "switch": ["switch", "nintendo switch", "switch 2"],
@@ -1719,14 +1604,14 @@ def _extract_preferences(text):
 
     platforms = []
     for canonical, aliases in PLATFORM_ALIASES.items():
-        if any(re.search(r"\b" + re.escape(alias) + r"\b", low) for alias in aliases):
+        if _has_term(low, aliases):
             platforms.append(canonical)
     if platforms and any(k in low for k in ["i play", "play on", "i use", "i own", "my platform", "i prefer", "main platform", "mostly play", "remember"]):
         changes["platforms"] = platforms
 
     genres = []
     for canonical, aliases in GENRE_ALIASES.items():
-        if any(alias in low for alias in aliases):
+        if _has_term(low, aliases):
             genres.append(canonical)
     if genres and any(k in low for k in ["i like", "i love", "i enjoy", "favorite", "favourite", "i prefer", "remember"]):
         changes["favorite_genres"] = genres
@@ -1734,7 +1619,7 @@ def _extract_preferences(text):
     disliked_genres = []
     if any(k in low for k in ["i hate", "i dislike", "i don't like", "i dont like", "avoid", "not a fan"]):
         for canonical, aliases in GENRE_ALIASES.items():
-            if any(alias in low for alias in aliases):
+            if _has_term(low, aliases):
                 disliked_genres.append(canonical)
     if disliked_genres:
         changes["disliked_genres"] = disliked_genres
@@ -1760,7 +1645,7 @@ def _extract_preferences(text):
             candidate = re.split(r"[.!?,;]| and ", candidates[-1], maxsplit=1)[0].strip()
             if candidate:
                 game = find_game_across_databases(candidate)
-                if game and candidate.lower() in game["title"].lower() or (game and game["title"].lower() in candidate.lower()):
+                if game and (candidate.lower() in game["title"].lower() or game["title"].lower() in candidate.lower()):
                     changes["favorite_games"] = [game["title"]]
 
     if any(k in low for k in ["hate", "dislike", "don't like", "dont like", "avoid"]):
@@ -2182,12 +2067,12 @@ def _format_ranked_games(title, games, source_url, source_label, pref_platform=N
     lines.append(f"Source: [{source_label}]({source_url})")
     lines.append("")
     results = []
-    for i, g in enumerate(games[:10], 1):
+    for i, g in enumerate(games[:20], 1):
         if "score" not in g:
             continue
         local = g.get("local") or _find_local_for_live_item(g["title"], g.get("year")) or {}
         platforms = g.get("platforms") or local.get("platforms") or ""
-        genre = g.get("genre") or local.get("genre") or ""
+        genre = g.get("genre") or (", ".join(g.get("genres")) if isinstance(g.get("genres"), list) else "") or local.get("genre") or ""
         year = g.get("year") or local.get("year") or ""
         desc = g.get("desc") or local.get("desc") or ""
         label = f"{i}. " if numbered else ""
@@ -2210,8 +2095,11 @@ def _format_ranked_games(title, games, source_url, source_label, pref_platform=N
 
 def get_year_response(year, min_score=None, pref_platform=None):
     if year > CURRENT_YEAR:
-        return (f"I don't have released Metacritic results for **{year}** because it is in the future. "
-                f"I won't invent a ranking. [Open Metacritic's current games page]({_metacritic_current_url()}).", [])
+        return (
+            f"I don't have released Metacritic results for **{year}** because it is in the future. "
+            f"I won't invent a ranking. [Open Metacritic's current games page]({_metacritic_current_url()}).",
+            [],
+        )
 
     live, is_live, source_url = fetch_metacritic_year(year, pref_platform, limit=10)
     if is_live:
@@ -2236,7 +2124,10 @@ def get_year_response(year, min_score=None, pref_platform=None):
 
     local_games = _local_year_games(year)
     if pref_platform:
-        local_games = [g for g in local_games if any(a in g.get("platforms", "").lower() for a in PLATFORM_ALIASES.get(pref_platform.lower(), [pref_platform.lower()]))]
+        local_games = [
+            g for g in local_games
+            if any(a in g.get("platforms", "").lower() for a in PLATFORM_ALIASES.get(pref_platform.lower(), [pref_platform.lower()]))
+        ]
     if min_score:
         local_games = [g for g in local_games if int(g.get("score") or 0) >= min_score]
     if local_games:
@@ -2250,8 +2141,11 @@ def get_year_response(year, min_score=None, pref_platform=None):
         return response + "\n\n*Live Metacritic retrieval was unavailable, so these results come from GamePulse's indexed historical dataset. I have not labeled them as live.*", results
 
     if 1984 <= year <= CURRENT_YEAR:
-        return (f"I couldn't retrieve a verified ranking for **{year}** right now, so I won't make one up. "
-                f"You can verify the year directly on [Metacritic]({_metacritic_year_url(year, pref_platform)}).", [])
+        return (
+            f"I couldn't retrieve a verified ranking for **{year}** right now, so I won't make one up. "
+            f"You can verify the year directly on [Metacritic]({_metacritic_year_url(year, pref_platform)}).",
+            [],
+        )
     return (f"I don't have a verified gaming dataset for **{year}**. I won't invent scores or rankings.", [])
 
 
@@ -2262,7 +2156,6 @@ def get_period_response(start_year, end_year, pref_platform=None):
         return "That year range is not valid.", []
 
     try:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
         years = list(range(start_year, end_year + 1))
         gathered = []
         with ThreadPoolExecutor(max_workers=min(6, len(years))) as executor:
@@ -2270,9 +2163,9 @@ def get_period_response(start_year, end_year, pref_platform=None):
             for fut in as_completed(future_map):
                 y = future_map[fut]
                 try:
-                    ranked, live, url = fut.result()
+                    ranked, live, _ = fut.result()
                 except Exception:
-                    ranked, live, url = [], False, _metacritic_year_url(y, pref_platform)
+                    ranked, live = [], False
                 if live:
                     for item in ranked:
                         local = _find_local_for_live_item(item["title"], y)
@@ -2325,7 +2218,10 @@ def format_all_time_response(pref_platform=None):
         for g in games:
             all_games.append(dict(g, year=year))
     if pref_platform:
-        all_games = [g for g in all_games if any(a in g.get("platforms", "").lower() for a in PLATFORM_ALIASES.get(pref_platform.lower(), [pref_platform.lower()]))]
+        all_games = [
+            g for g in all_games
+            if any(a in g.get("platforms", "").lower() for a in PLATFORM_ALIASES.get(pref_platform.lower(), [pref_platform.lower()]))
+        ]
     all_games.sort(key=lambda g: (-int(g.get("score") or 0), g.get("title", "").lower()))
     seen = set()
     deduped = []
@@ -2382,7 +2278,7 @@ def find_game_across_databases(name):
                 "score": best.get("score"),
                 "year": best.get("year"),
                 "platforms": platforms or (detail.get("platform") if detail else ""),
-                "genre": "",
+                "genre": ", ".join(detail.get("genres", [])) if detail else "",
                 "desc": "",
                 "slug": best.get("slug"),
                 "live": True,
@@ -2413,7 +2309,7 @@ def _find_explicit_game_in_text(text):
 def _extract_platform(text):
     low = text.lower()
     for canonical, aliases in PLATFORM_ALIASES.items():
-        if any(re.search(r"\b" + re.escape(alias) + r"\b", low) for alias in aliases):
+        if _has_term(low, aliases):
             return canonical
     return None
 
@@ -2448,17 +2344,21 @@ RANKING_TERMS = {
 }
 
 GENRE_FAMILY_ALIASES = {
-    "platformer": ["platformer", "platformers", "platforming", "platform game", "platform games", "2d platformer", "3d platformer", "3d platformers", "2d platformers", "2d platform games", "3d platform games", "jump and run", "jump-and-run"],
-    "rpg": ["rpg", "role playing", "role-playing", "role playing games", "role-playing games"],
-    "jrpg": ["jrpg", "japanese rpg", "japanese role playing"],
-    "crpg": ["crpg", "computer rpg", "computer role playing"],
-    "action rpg": ["action rpg", "action-rpg", "action role playing"],
-    "soulslike": ["soulslike", "souls-like", "souls like", "soulsborne"],
-    "fps": ["fps", "first person shooter", "first-person shooter", "first person shooters", "shooters"],
+    "platformer": [
+        "platformer", "platformers", "platforming", "platform game", "platform games",
+        "2d platformer", "3d platformer", "3d platformers", "2d platformers",
+        "2d platform games", "3d platform games", "jump and run", "jump-and-run",
+    ],
+    "rpg": ["rpg", "rpgs", "role playing", "role-playing", "role playing games", "role-playing games"],
+    "jrpg": ["jrpg", "jrpgs", "japanese rpg", "japanese role playing"],
+    "crpg": ["crpg", "crpgs", "computer rpg", "computer role playing"],
+    "action rpg": ["action rpg", "action rpgs", "action-rpg", "action role playing", "arpg"],
+    "soulslike": ["soulslike", "soulslikes", "souls-like", "souls like", "soulsborne"],
+    "fps": ["fps", "first person shooter", "first-person shooter", "first person shooters", "shooter", "shooters"],
     "horror": ["horror", "survival horror", "psychological horror", "horror games"],
     "strategy": ["strategy", "strategy games", "4x", "rts", "real-time strategy", "turn based strategy", "turn-based strategy"],
-    "roguelike": ["roguelike", "roguelite", "rogue-like", "rogue-lite", "rogue like"],
-    "deckbuilder": ["deckbuilder", "deck builder", "card battler", "card-based"],
+    "roguelike": ["roguelike", "roguelikes", "roguelite", "roguelites", "rogue-like", "rogue-lite", "rogue like"],
+    "deckbuilder": ["deckbuilder", "deckbuilders", "deck builder", "card battler", "card-based"],
     "racing": ["racing", "racing games", "racer", "racing game"],
     "fighting": ["fighting", "fighting games", "fighter", "fighting game"],
     "stealth": ["stealth", "stealth games", "stealth game"],
@@ -2471,6 +2371,33 @@ GENRE_FAMILY_ALIASES = {
     "sports": ["sports", "sports games", "sport game"],
     "puzzle": ["puzzle", "puzzle games", "puzzle game"],
     "sandbox": ["sandbox", "sandbox games", "sandbox game"],
+}
+
+# Explicit mapping from canonical genre keys to matching archetype IDs
+GENRE_TO_ARCHETYPE_IDS = {
+    "platformer": {"platformer"},
+    "rpg": {"action_rpg_loot", "jrpg", "crpg", "open_world_rpg", "tactical_turn_based", "mmo_shared_world"},
+    "jrpg": {"jrpg"},
+    "crpg": {"crpg"},
+    "action rpg": {"action_rpg_loot", "soulslike_jedi"},
+    "soulslike": {"soulslike_jedi"},
+    "fps": {"fast_fps", "boomer_shooter", "hero_competitive_shooter", "extraction_milsim"},
+    "horror": {"survival_horror"},
+    "strategy": {"grand_strategy_rts", "tactical_turn_based", "colony_management_factory"},
+    "roguelike": {"roguelike_deckbuilder"},
+    "deckbuilder": {"roguelike_deckbuilder", "card_battler_tcg"},
+    "racing": {"racing_motorsport"},
+    "fighting": {"fighting_brawler"},
+    "stealth": {"stealth_immersive_sim"},
+    "metroidvania": {"soulslike_jedi"},
+    "open-world": {"open_world_rpg", "superhero_openworld"},
+    "cozy": {"cozy_farming_sim"},
+    "survival": {"survival_crafting_sandbox", "survival_horror"},
+    "adventure": {"open_world_rpg", "puzzle_detective_narrative"},
+    "simulation": {"vehicle_space_simulation", "colony_management_factory", "cozy_farming_sim"},
+    "sports": {"sports_athletics"},
+    "puzzle": {"puzzle_detective_narrative"},
+    "sandbox": {"survival_crafting_sandbox", "open_world_rpg"},
 }
 
 
@@ -2486,7 +2413,7 @@ def _extract_genre(text):
     candidates = []
     for canonical, aliases in GENRE_FAMILY_ALIASES.items():
         for alias in aliases:
-            if re.search(r"\b" + re.escape(alias) + r"\b", low):
+            if _has_term(low, [alias]):
                 candidates.append((len(alias), canonical))
     if not candidates:
         return None
@@ -2602,16 +2529,20 @@ def _genre_tokens_for_record(record):
 def _genre_matches(record, requested):
     if not requested:
         return True
+    req_norm = _normalize_search_text(requested)
     text = _genre_tokens_for_record(record)
-    aliases = GENRE_FAMILY_ALIASES.get(requested, [requested])
-    if any(re.search(r"\b" + re.escape(alias) + r"\b", text) for alias in aliases):
+    aliases = GENRE_FAMILY_ALIASES.get(req_norm, [req_norm])
+    if text and _has_term(text, aliases):
         return True
-    title = _normalize_search_text(record.get("title", ""))
-    for arch in ALL_ARCHETYPES:
-        if requested not in (arch.get("title", "").lower()) and not any(requested == g for g in GENRE_FAMILY_ALIASES if g in arch.get("title", "").lower()):
-            continue
-        if any(_normalize_search_text(g.get("title", "")) == title for g in arch.get("games", [])):
-            return True
+    # Only fall back to curated archetype mapping using explicit archetype IDs (no loose substring matches)
+    allowed_arch_ids = GENRE_TO_ARCHETYPE_IDS.get(req_norm, set())
+    if allowed_arch_ids:
+        title = _normalize_search_text(record.get("title", ""))
+        for arch in ALL_ARCHETYPES:
+            if arch.get("id") not in allowed_arch_ids:
+                continue
+            if any(_normalize_search_text(g.get("title", "")) == title for g in arch.get("games", [])):
+                return True
     return False
 
 
@@ -2644,12 +2575,13 @@ def _record_matches_platform(record, platform):
 
 def _candidate_pages_for_scope(start_year=None, end_year=None, max_pages=3):
     offsets = [i * 50 for i in range(max_pages)]
+
     def one(offset):
         items, ok, url = _browse_metacritic_games(year_min=start_year, year_max=end_year, limit=50, offset=offset)
         return offset, items, ok, url
+
     out = []
     try:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
         with ThreadPoolExecutor(max_workers=min(4, len(offsets))) as ex:
             futures = [ex.submit(one, offset) for offset in offsets]
             for fut in as_completed(futures):
@@ -2660,7 +2592,7 @@ def _candidate_pages_for_scope(start_year=None, end_year=None, max_pages=3):
     items = []
     ok_any = False
     url = _metacritic_all_time_url() if start_year is None and end_year is None else _metacritic_year_url(end_year or start_year)
-    for offset, page, ok, page_url in sorted(out, key=lambda x: x[0]):
+    for _, page, ok, page_url in sorted(out, key=lambda x: x[0]):
         if ok:
             ok_any = True
             url = page_url
@@ -2703,8 +2635,11 @@ def get_filtered_ranking_response(filters):
             all_time = True
 
     if start_year is not None and start_year > CURRENT_YEAR:
-        return (f"I don't have released Metacritic results for **{start_year}** or later because that is in the future. I won't invent a ranking. "
-                f"[Open Metacritic]({_metacritic_current_url()})", [])
+        return (
+            f"I don't have released Metacritic results for **{start_year}** or later because that is in the future. I won't invent a ranking. "
+            f"[Open Metacritic]({_metacritic_current_url()})",
+            [],
+        )
     if end_year is not None and end_year > CURRENT_YEAR:
         end_year = CURRENT_YEAR
     if start_year is not None:
@@ -2729,14 +2664,21 @@ def get_filtered_ranking_response(filters):
             continue
         seen.add(title_key)
         item["year"] = item.get("year") or start_year
-        if genre and not _genre_matches(item, genre) and item.get("genres"):
-            continue
-        if genre and not item.get("genres"):
-            detail = _fetch_metacritic_game_detail(item.get("slug"))
-            if not detail or not _genre_matches({**item, "genres": detail.get("genres", [])}, genre):
-                continue
-            item["detail"] = detail
-            item["genres"] = detail.get("genres", [])
+        local = _find_local_for_live_item(item.get("title", ""), item.get("year"))
+        if local:
+            item["local"] = local
+        if genre:
+            if item.get("genres") or local:
+                if not _genre_matches(item, genre):
+                    continue
+            else:
+                detail = _fetch_metacritic_game_detail(item.get("slug"))
+                if not detail:
+                    continue
+                item["detail"] = detail
+                item["genres"] = detail.get("genres", [])
+                if not _genre_matches(item, genre):
+                    continue
         prepared.append(item)
         if len(prepared) >= max(limit * 12, 60):
             break
@@ -2759,14 +2701,12 @@ def get_filtered_ranking_response(filters):
 
     if platform:
         try:
-            from concurrent.futures import ThreadPoolExecutor
             for batch_start in range(0, len(prepared), 12):
                 batch = prepared[batch_start:batch_start + 12]
                 with ThreadPoolExecutor(max_workers=min(12, len(batch))) as ex:
                     for record in ex.map(enrich_platform, batch):
-                        if record:
-                            if score_floor is None or record["rank_score"] >= score_floor:
-                                enriched.append(record)
+                        if record and (score_floor is None or record["rank_score"] >= score_floor):
+                            enriched.append(record)
                 if len(enriched) >= max(limit, 5):
                     break
         except Exception:
@@ -2807,24 +2747,28 @@ def get_filtered_ranking_response(filters):
         lines = [f"🏆 **{title}**", "", f"Source: [Metacritic]({source_url})", ""]
         results = []
         for i, game in enumerate(selected, 1):
-            local = game.get("local") or _find_local_for_live_item(game['title'], game.get('year')) or {}
+            local = game.get("local") or _find_local_for_live_item(game["title"], game.get("year")) or {}
             year = game.get("year") or local.get("year") or ""
             plats = game.get("platforms") or local.get("platforms") or ""
             genres = game.get("genres") or local.get("genre") or game.get("genre") or ""
             lines.append(f"**{i}. {game['title']}** — **Metacritic {game['rank_score']}/100**")
-            if year: lines.append(f"- **Year:** {year}")
-            if plats: lines.append(f"- **Platforms:** {plats}")
+            if year:
+                lines.append(f"- **Year:** {year}")
+            if plats:
+                lines.append(f"- **Platforms:** {plats}")
             if genres:
-                if isinstance(genres, list): genres = ", ".join(genres)
+                if isinstance(genres, list):
+                    genres = ", ".join(genres)
                 lines.append(f"- **Genre:** {genres}")
             desc = local.get("desc") or game.get("desc")
-            if desc: lines.append(f"- **Why it stands out:** {desc}")
+            if desc:
+                lines.append(f"- **Why it stands out:** {desc}")
             lines.append(f"- [Metacritic page]({_metacritic_game_url(game['title'])})")
             lines.append("")
             results.append(game["title"])
         return "\n".join(lines).strip(), results
 
-    # Live retrieval unavailable: use clearly labeled indexed data fallback
+    # Fallback to indexed historical data with an accurate disclaimer
     local = _grounded_local_candidates(start_year, end_year, genre, platform)
     if score_floor is not None:
         local = [g for g in local if int(g.get("score") or 0) >= score_floor]
@@ -2832,17 +2776,34 @@ def get_filtered_ranking_response(filters):
     if selected:
         scope_label = "all time" if start_year is None else (str(start_year) if start_year == end_year else f"{start_year}–{end_year}")
         qualifier = []
-        if genre: qualifier.append(genre.title())
-        if platform: qualifier.append(platform.upper() if platform != "steam deck" else "Steam Deck")
+        if genre:
+            qualifier.append(genre.title())
+        if platform:
+            qualifier.append(platform.upper() if platform != "steam deck" else "Steam Deck")
         heading = "Top Indexed Metacritic Games"
-        if qualifier: heading += " — " + " on ".join(qualifier)
+        if qualifier:
+            heading += " — " + " on ".join(qualifier)
         heading += f" ({scope_label})"
-        response, results = _format_ranked_games(heading, selected, _metacritic_year_url(end_year or CURRENT_YEAR, platform) if end_year else _metacritic_all_time_url(), "GamePulse indexed historical data", platform)
-        return response + "\n\n*Live Metacritic retrieval was unavailable, so these are clearly labeled indexed historical results rather than a claim of live ranking data.*", results
+        response, results = _format_ranked_games(
+            heading,
+            selected,
+            _metacritic_year_url(end_year or CURRENT_YEAR, platform) if end_year else _metacritic_all_time_url(),
+            "GamePulse indexed historical data",
+            platform,
+        )
+        note = (
+            "Live Metacritic returned no matches for those exact filters on the checked pages, so these are clearly labeled indexed historical results."
+            if live_ok
+            else "Live Metacritic retrieval was unavailable, so these are clearly labeled indexed historical results rather than a claim of live ranking data."
+        )
+        return f"{response}\n\n*{note}*", results
 
     url = _metacritic_year_url(end_year or CURRENT_YEAR, platform) if end_year else _metacritic_all_time_url()
-    return (f"I couldn't retrieve a verified Metacritic ranking matching all of those filters right now. I won't substitute unrelated games or invent scores. "
-            f"[Check Metacritic directly]({url})."), []
+    return (
+        f"I couldn't retrieve a verified Metacritic ranking matching all of those filters right now. I won't substitute unrelated games or invent scores. "
+        f"[Check Metacritic directly]({url}).",
+        [],
+    )
 
 
 def _is_year_ranking_query(text):
@@ -2873,12 +2834,17 @@ def _general_recommendations(text, mem):
         arch_text = (arch.get("title", "") + " " + arch.get("description", "")).lower()
         score = 1
         for genre in preferred:
-            if genre in arch_text:
+            aliases = GENRE_FAMILY_ALIASES.get(genre, [genre])
+            if arch.get("id") in GENRE_TO_ARCHETYPE_IDS.get(genre, set()) or _has_term(arch_text, aliases):
                 score += 4
         for g in arch.get("games", []):
             if platform and not any(platform.lower() in str(p).lower() or any(a in str(p).lower() for a in PLATFORM_ALIASES.get(platform, [])) for p in g.get("platforms", [])):
                 continue
-            if any(d in arch_text or d in g.get("desc", "").lower() for d in disliked):
+            g_text = (arch_text + " " + g.get("desc", "")).lower()
+            if any(
+                arch.get("id") in GENRE_TO_ARCHETYPE_IDS.get(d, set()) or _has_term(g_text, GENRE_FAMILY_ALIASES.get(d, [d]))
+                for d in disliked
+            ):
                 continue
             candidates.append((score, g, arch))
 
@@ -2929,16 +2895,19 @@ def _recommend_from_preferences(text, mem):
     for arch in ALL_ARCHETYPES:
         score = 0
         keywords = arch.get("keywords", [])
-        if any(k in low for k in keywords):
+        if _has_term(low, keywords):
             score += 5
         if resolved_target:
             target_text = (resolved_target.get("genre", "") + " " + resolved_target.get("desc", "")).lower()
-            if any(k in target_text or k in arch.get("title", "").lower() for k in keywords):
+            if _has_term(target_text, keywords) or _has_term(arch.get("title", ""), keywords):
                 score += 6
-            if resolved_target.get("genre") and resolved_target.get("genre").lower() in arch.get("title", "").lower():
+            if resolved_target.get("genre") and _has_term(arch.get("title", ""), [resolved_target.get("genre")]):
                 score += 4
         for genre in favorite_genres:
-            if genre in arch.get("title", "").lower() or genre in arch.get("description", "").lower():
+            if arch.get("id") in GENRE_TO_ARCHETYPE_IDS.get(genre, set()) or _has_term(
+                arch.get("title", "") + " " + arch.get("description", ""),
+                GENRE_FAMILY_ALIASES.get(genre, [genre]),
+            ):
                 score += 2
         if score:
             for g in arch.get("games", []):
@@ -2950,7 +2919,11 @@ def _recommend_from_preferences(text, mem):
     for base_score, game, arch in candidates:
         if target_platform and not any(target_platform.lower() in p.lower() or any(a in p.lower() for a in PLATFORM_ALIASES.get(target_platform, [])) for p in game.get("platforms", [])):
             base_score -= 3
-        if any(d in game.get("desc", "").lower() or d in arch.get("title", "").lower() for d in disliked_genres):
+        g_text = (game.get("desc", "") + " " + arch.get("title", "")).lower()
+        if any(
+            arch.get("id") in GENRE_TO_ARCHETYPE_IDS.get(d, set()) or _has_term(g_text, GENRE_FAMILY_ALIASES.get(d, [d]))
+            for d in disliked_genres
+        ):
             base_score -= 5
         ranked.append((base_score, game, arch))
     ranked.sort(key=lambda x: (-x[0], -int(x[1].get("score", 0))))
@@ -2964,13 +2937,21 @@ def _recommend_from_preferences(text, mem):
         lines.append(f"**Genres to avoid:** {', '.join(disliked_genres)}")
     lines.append("")
     results = []
-    for i, (_, g, arch) in enumerate(ranked[:5], 1):
+    seen = set()
+    for _, g, arch in ranked:
+        if g["title"].lower() in seen:
+            continue
+        seen.add(g["title"].lower())
+        i = len(results) + 1
         lines.append(f"**{i}. {g['title']}** — **Metacritic {g['score']}**")
         lines.append(f"- **Genre:** {arch['title']}")
         lines.append(f"- **Platforms:** {', '.join(g['platforms'])}")
         lines.append(f"- {g['desc']}")
+        lines.append(f"- [Metacritic page]({_metacritic_game_url(g['title'])})")
         lines.append("")
         results.append(g["title"])
+        if len(results) >= 5:
+            break
     return "\n".join(lines), results
 
 
@@ -2991,19 +2972,26 @@ def _game_response(game, user_text, session_memory):
         lines.append("")
         lines.append("**Relevant GamePulse coverage:**")
         for r in reviews[:3]:
-            lines.append(f"- [{r['title']}]({r['link']}) — {r['source']} ({r['published']})")
+            lines.append(f"- [{r['title']}]({r['link']}) — {r['source']} ({r['published'][:10]})")
     return "\n".join(lines), [title]
 
 
 def _comparison_response(a, b):
-    lines = [f"⚔️ **{a['title']} vs. {b['title']}**", "", "| Metric | First game | Second game |", "|---|---|---|",
-             f"| Metacritic | **{a.get('score', 'N/A')}** | **{b.get('score', 'N/A')}** |",
-             f"| Year | {a.get('year', 'N/A')} | {b.get('year', 'N/A')} |",
-             f"| Genre | {a.get('genre', 'N/A')} | {b.get('genre', 'N/A')} |",
-             f"| Platforms | {a.get('platforms', 'N/A')} | {b.get('platforms', 'N/A')} |", "",
-             f"**{a['title']}:** {a.get('desc', '')}",
-             f"**{b['title']}:** {b.get('desc', '')}", "",
-             f"[Metacritic — {a['title']}]({_metacritic_game_url(a['title'])}) · [Metacritic — {b['title']}]({_metacritic_game_url(b['title'])})"]
+    lines = [
+        f"⚔️ **{a['title']} vs. {b['title']}**",
+        "",
+        "| Metric | First game | Second game |",
+        "|---|---|---|",
+        f"| Metacritic | **{a.get('score', 'N/A')}** | **{b.get('score', 'N/A')}** |",
+        f"| Year | {a.get('year', 'N/A')} | {b.get('year', 'N/A')} |",
+        f"| Genre | {a.get('genre', 'N/A')} | {b.get('genre', 'N/A')} |",
+        f"| Platforms | {a.get('platforms', 'N/A')} | {b.get('platforms', 'N/A')} |",
+        "",
+        f"**{a['title']}:** {a.get('desc', '')}",
+        f"**{b['title']}:** {b.get('desc', '')}",
+        "",
+        f"[Metacritic — {a['title']}]({_metacritic_game_url(a['title'])}) · [Metacritic — {b['title']}]({_metacritic_game_url(b['title'])})",
+    ]
     return "\n".join(lines), [a["title"], b["title"]]
 
 
@@ -3058,7 +3046,10 @@ def handle_pulsar_chat(messages, user_id=None):
     except sqlite3.OperationalError:
         init_db()
     if not messages:
-        return ("Hi! I'm Pulsar, your Gaming-Focused AI. Ask me about any game, any release year, rankings, comparisons, reviews, recommendations, current gaming news, or your session preferences.", [])
+        return (
+            "Hi! I'm Pulsar, your Gaming-Focused AI. Ask me about any game, any release year, rankings, comparisons, reviews, recommendations, current gaming news, or your session preferences.",
+            [],
+        )
 
     session_id = user_id or "pulsar_session_anonymous"
     state = _get_pulsar_session(session_id)
@@ -3149,9 +3140,12 @@ def handle_pulsar_chat(messages, user_id=None):
 
     if game:
         if any(term in lower_q for term in ["developer", "developed", "publisher", "release date", "when did", "who made"]):
-            return (f"I have the verified indexed facts for **{game['title']}** — its Metacritic score, year, platforms, genre, and overview — "
-                    "but developer/publisher metadata is not present in my grounded record, so I won't guess. "
-                    f"[Open its Metacritic page]({_metacritic_game_url(game['title'])}) for the authoritative details.", [game['title']])
+            return (
+                f"I have the verified indexed facts for **{game['title']}** — its Metacritic score, year, platforms, genre, and overview — "
+                "but developer/publisher metadata is not present in my grounded record, so I won't guess. "
+                f"[Open its Metacritic page]({_metacritic_game_url(game['title'])}) for the authoritative details.",
+                [game["title"]],
+            )
         reply, results = _game_response(game, current_msg, mem)
         state["last_results"] = results
         return reply, results
@@ -3166,11 +3160,13 @@ def handle_pulsar_chat(messages, user_id=None):
 
     if any(k in lower_q for k in ["latest news", "latest gaming news", "what's new", "whats new", "today's news", "recent gaming news", "recent stories", "articles posted today"]):
         articles = get_articles(limit=8)
+        if not articles:
+            return "No live gaming news articles have been indexed yet. Check back in a moment while the RSS feeds sync!", []
         lines = ["📰 **Latest Gaming Coverage in GamePulse**", ""]
         results = []
         for i, article in enumerate(articles[:8], 1):
             lines.append(f"**{i}. [{article['title']}]({article['link']})**")
-            lines.append(f"- {article['source']} • {article['published']} • #{article['category']}")
+            lines.append(f"- {article['source']} • {article['published'][:10]} • #{article['category']}")
             if article.get("summary"):
                 lines.append(f"- {article['summary'][:220]}")
             lines.append("")
@@ -3202,7 +3198,6 @@ def handle_pulsar_chat(messages, user_id=None):
     )
 
 
-
 HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -3223,6 +3218,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       --accent: #ff4466;
       --accent-glow: rgba(255, 68, 102, 0.35);
       --primary: #3b82f6;
+      --link-bright: #60a5fa;
+      --link-bright-hover: #93c5fd;
       --text-main: #f1f5f9;
       --text-muted: #94a3b8;
       --font-sans: 'Plus Jakarta Sans', system-ui, sans-serif;
@@ -3261,15 +3258,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       align-items: center;
       gap: 12px;
       text-decoration: none;
-    }
-    .logo-badge {
-      background: linear-gradient(135deg, var(--accent), #ff6b8b);
-      color: #fff;
-      font-weight: 800;
-      font-size: 1.1rem;
-      padding: 6px 12px;
-      border-radius: 8px;
-      box-shadow: 0 4px 14px var(--accent-glow);
     }
     .logo-text {
       font-size: 1.4rem;
@@ -3388,10 +3376,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       font-size: 0.85rem;
       font-weight: 600;
       cursor: pointer;
-      display: flex;
+      display: inline-flex;
       align-items: center;
       gap: 6px;
       transition: all 0.2s ease;
+    }
+    .view-toggle-btn svg {
+      flex-shrink: 0;
     }
     .view-toggle-btn:hover {
       border-color: var(--accent);
@@ -3627,6 +3618,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       line-height: 1.5;
       word-break: break-word;
     }
+    .pulsar-msg a {
+      color: var(--link-bright);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+      font-weight: 600;
+    }
+    .pulsar-msg a:hover {
+      color: var(--link-bright-hover);
+    }
     .pulsar-msg-bot {
       background: var(--bg-card);
       border: 1px solid var(--border);
@@ -3637,6 +3637,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       background: var(--accent);
       color: #fff;
       align-self: flex-end;
+    }
+    .pulsar-msg-user a {
+      color: #ffffff;
     }
     .pulsar-msg-bot.loading {
       color: var(--text-muted);
@@ -3752,8 +3755,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <div class="view-controls">
       <span class="view-label">Feed Layout:</span>
-      <button id="gridBtn" class="view-toggle-btn active" onclick="setFeedView('grid')" title="Switch to Grid View">⊞ Grid</button>
-      <button id="listBtn" class="view-toggle-btn" onclick="setFeedView('list')" title="Switch to List View">☰ List</button>
+      <button id="gridBtn" class="view-toggle-btn active" onclick="setFeedView('grid')" title="Switch to Grid View">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <rect x="1" y="1" width="6" height="6" rx="1"/>
+          <rect x="9" y="1" width="6" height="6" rx="1"/>
+          <rect x="1" y="9" width="6" height="6" rx="1"/>
+          <rect x="9" y="9" width="6" height="6" rx="1"/>
+        </svg>
+        Grid
+      </button>
+      <button id="listBtn" class="view-toggle-btn" onclick="setFeedView('list')" title="Switch to List View">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <rect x="1" y="2" width="14" height="2.5" rx="1"/>
+          <rect x="1" y="6.75" width="14" height="2.5" rx="1"/>
+          <rect x="1" y="11.5" width="14" height="2.5" rx="1"/>
+        </svg>
+        List
+      </button>
     </div>
 
     <div class="grid" id="articlesGrid">
@@ -3763,7 +3781,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   <!-- Pulsar Floating Button (Bottom-Right Docked) -->
   <button class="pulsar-fab" onclick="openPulsar()">
-    ⚡ Ask Pulsar
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z"/>
+    </svg>
+    Ask Pulsar
   </button>
 
   <!-- Pulsar Modal Drawer -->
@@ -3771,7 +3792,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="pulsar-window">
       <div class="pulsar-header">
         <div class="pulsar-title">
-          <span>🎮</span> Pulsar AI Gaming Concierge
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="6" width="20" height="12" rx="6"/>
+            <path d="M6 12h4M8 10v4"/>
+            <circle cx="15" cy="11" r="1" fill="currentColor"/>
+            <circle cx="17" cy="13" r="1" fill="currentColor"/>
+          </svg>
+          Pulsar AI Gaming Concierge
         </div>
         <button class="pulsar-close" onclick="closePulsar()">&times;</button>
       </div>
@@ -3783,13 +3810,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       </div>
       <div class="pulsar-quick-prompts">
-        <span class="quick-chip" onclick="sendPrompt('best game from 1999')">🕹️ Best Game from 1999</span>
-        <span class="quick-chip" onclick="sendPrompt('best rated games of the last decade')">🏆 Best Games of the Decade</span>
-        <span class="quick-chip" onclick="sendPrompt('highest rated games of all time')">👑 All-Time Greatest</span>
-        <span class="quick-chip" onclick="sendPrompt('Articles posted today')">📰 Articles posted today</span>
-        <span class="quick-chip" onclick="sendPrompt('show me 2026 games rated 80+ or more')">🌟 2026 Games (80+)</span>
-        <span class="quick-chip" onclick="sendPrompt('⚔️ Action RPGs & Diablo')">⚔️ Action RPGs & Diablo</span>
-        <span class="quick-chip" onclick="sendPrompt('I like games like Prototype 2')">🧬 Like Prototype 2</span>
+        <span class="quick-chip" onclick="sendPrompt('best game from 1999')">Best Game from 1999</span>
+        <span class="quick-chip" onclick="sendPrompt('best rated games of the last decade')">Best Games of the Decade</span>
+        <span class="quick-chip" onclick="sendPrompt('highest rated games of all time')">All-Time Greatest</span>
+        <span class="quick-chip" onclick="sendPrompt('Articles posted today')">Articles posted today</span>
+        <span class="quick-chip" onclick="sendPrompt('show me 2026 games rated 80+ or more')">2026 Games (80+)</span>
+        <span class="quick-chip" onclick="sendPrompt('Action RPGs & Diablo')">Action RPGs & Diablo</span>
+        <span class="quick-chip" onclick="sendPrompt('I like games like Prototype 2')">Like Prototype 2</span>
       </div>
       <div class="pulsar-footer">
         <input type="text" id="pulsarInput" class="pulsar-input" placeholder="Ask for recommendations, reviews, scores..." onkeydown="handleKeyDown(event)">
@@ -3885,7 +3912,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         const data = await response.json();
         const reply = data.reply || 'Sorry, I had trouble processing that request.';
-        
+
         chatHistory.push({ role: 'assistant', content: reply });
         updateMessage(typingId, formatMarkdown(reply));
       } catch (err) {
@@ -3943,6 +3970,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
+
 class GamePulseHandler(BaseHTTPRequestHandler):
     def send_cors_headers(self):
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -3964,7 +3992,12 @@ class GamePulseHandler(BaseHTTPRequestHandler):
             host = urllib.parse.urlparse(METACRITIC_API_BASE).hostname or "backend.metacritic.com"
             addresses = _resolve_dns(host)
             key_available = bool(_discover_metacritic_api_key())
-            payload = {"host": host, "dns_resolved": bool(addresses), "address_count": len(addresses), "api_key_available": key_available}
+            payload = {
+                "host": host,
+                "dns_resolved": bool(addresses),
+                "address_count": len(addresses),
+                "api_key_available": key_available,
+            }
             resp_bytes = json.dumps(payload).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -3981,7 +4014,7 @@ class GamePulseHandler(BaseHTTPRequestHandler):
             search = query_params.get("q", [None])[0]
             articles = get_articles(tag=tag, search=search)
             resp_bytes = json.dumps(articles).encode("utf-8")
-            
+
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(resp_bytes)))
@@ -3996,7 +4029,7 @@ class GamePulseHandler(BaseHTTPRequestHandler):
             user_id = query_params.get("user_id", [None])[0]
             mem = get_user_memory(user_id) if user_id else {}
             resp_bytes = json.dumps(mem).encode("utf-8")
-            
+
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(resp_bytes)))
@@ -4021,35 +4054,42 @@ class GamePulseHandler(BaseHTTPRequestHandler):
                 "active_industry": "active" if active_tag == "INDUSTRY" else "",
                 "active_rumor": "active" if active_tag == "RUMOR" else "",
                 "active_indie": "active" if active_tag == "INDIE" else "",
-                "search_query": search or ""
+                "search_query": html.escape(search or "", quote=True),
             }
 
             cards_html = ""
             if not articles:
                 cards_html = """
                 <div style="grid-column: 1 / -1; text-align: center; padding: 60px 20px; color: var(--text-muted);">
-                  <h3>No stories in this section yet.</h3>
-                  <p>Check back shortly as new live feeds are indexed.</p>
+                  <h3>No live stories indexed in this section yet.</h3>
+                  <p>Check back shortly while fresh RSS feeds sync.</p>
                 </div>
                 """
             else:
                 for a in articles:
-                    score_span = f'<span class="card-score">{a["score"]}</span>' if a["score"] else ""
-                    pub_date = a["published"][:10] if a.get("published") else ""
+                    safe_title = html.escape(a.get("title") or "", quote=True)
+                    safe_summary = html.escape(a.get("summary") or "", quote=True)
+                    safe_source = html.escape(a.get("source") or "", quote=True)
+                    safe_link = html.escape(a.get("link") or "#", quote=True)
+                    safe_category = html.escape(a.get("category") or "INDUSTRY", quote=True)
+                    safe_image = html.escape(a.get("image_url") or DEFAULT_ARTICLE_IMAGE, quote=True)
+                    safe_score = html.escape(a.get("score") or "", quote=True)
+                    score_span = f'<span class="card-score">{safe_score}</span>' if safe_score else ""
+                    pub_date = html.escape((a.get("published") or "")[:10], quote=True)
                     cards_html += f"""
                     <article class="card">
-                      <img class="card-thumb" src="{a['image_url']}" alt="{a['title']}" loading="lazy" onerror="this.src='https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=600&q=80'">
+                      <img class="card-thumb" src="{safe_image}" alt="{safe_title}" loading="lazy" onerror="this.src='{DEFAULT_ARTICLE_IMAGE}'">
                       <div class="card-body">
                         <div class="card-meta">
-                          <span class="badge badge-{a['category']}">{a['category']}</span>
+                          <span class="badge badge-{safe_category}">{safe_category}</span>
                           {score_span}
                         </div>
                         <h2 class="card-title">
-                          <a href="{a['link']}" target="_blank" rel="noopener">{a['title']}</a>
+                          <a href="{safe_link}" target="_blank" rel="noopener">{safe_title}</a>
                         </h2>
-                        <p class="card-summary">{a['summary']}</p>
+                        <p class="card-summary">{safe_summary}</p>
                         <div class="card-footer">
-                          <span>{a['source']}</span>
+                          <span>{safe_source}</span>
                           <span>{pub_date}</span>
                         </div>
                       </div>
@@ -4066,7 +4106,7 @@ class GamePulseHandler(BaseHTTPRequestHandler):
             page_html = page_html.replace("__ACTIVE_RUMOR__", active_map["active_rumor"])
             page_html = page_html.replace("__ACTIVE_INDIE__", active_map["active_indie"])
             page_html = page_html.replace("__SEARCH_QUERY__", active_map["search_query"])
-            
+
             resp_bytes = page_html.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -4093,7 +4133,7 @@ class GamePulseHandler(BaseHTTPRequestHandler):
                 messages = data.get("history", [])
                 user_msg = data.get("message", "")
                 user_id = data.get("user_id")
-                
+
                 if not messages and user_msg:
                     messages = [{"role": "user", "content": user_msg}]
                 elif messages and user_msg and (not messages or messages[-1].get("content") != user_msg):
@@ -4101,7 +4141,7 @@ class GamePulseHandler(BaseHTTPRequestHandler):
 
                 result = handle_pulsar_chat(messages, user_id=user_id)
                 reply = result[0] if isinstance(result, tuple) else result
-            except Exception as e:
+            except Exception:
                 reply = "I encountered an error analyzing your request. Please try again!"
 
             resp_bytes = json.dumps({"reply": reply}).encode("utf-8")
@@ -4128,7 +4168,7 @@ class GamePulseHandler(BaseHTTPRequestHandler):
                 resp_bytes = json.dumps({"status": "ok"}).encode("utf-8")
             except Exception:
                 resp_bytes = json.dumps({"status": "error"}).encode("utf-8")
-                
+
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(resp_bytes)))
@@ -4143,6 +4183,7 @@ class GamePulseHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(b"404 Not Found")
+
 
 # ---------------------------------------------------------------------------
 # Main Execution
@@ -4169,6 +4210,7 @@ def main():
         pass
     finally:
         server.server_close()
+
 
 if __name__ == "__main__":
     main()
