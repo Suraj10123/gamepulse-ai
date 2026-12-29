@@ -4052,23 +4052,55 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
+    function savePulsarState() {
+      try {
+        localStorage.setItem('gp_pulsar_history', JSON.stringify(chatHistory.slice(-40)));
+        localStorage.setItem('gp_pulsar_session_id', userId);
+      } catch (_) {}
+    }
+
+    function restorePulsarState() {
+      try {
+        const storedId = localStorage.getItem('gp_pulsar_session_id');
+        if (storedId) userId = storedId;
+        const storedHistory = localStorage.getItem('gp_pulsar_history');
+        if (storedHistory) {
+          const parsed = JSON.parse(storedHistory);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            chatHistory = parsed;
+            const msgs = document.getElementById('pulsarMessages');
+            parsed.forEach(m => {
+              if (!m || !m.content) return;
+              const sender = m.role === 'user' ? 'user' : 'bot';
+              appendMessage(m.content, sender, false);
+            });
+            if (msgs) msgs.scrollTop = msgs.scrollHeight;
+          }
+        }
+        if (localStorage.getItem('gp_pulsar_open') === '1') {
+          document.getElementById('pulsarModal').classList.add('active');
+        }
+      } catch (_) {}
+    }
+
     document.addEventListener('DOMContentLoaded', () => {
       const savedView = localStorage.getItem('gp_feed_view');
       if (savedView === 'list') {
         setFeedView('list');
       }
+      restorePulsarState();
     });
 
     function openPulsar() {
       document.getElementById('pulsarModal').classList.add('active');
+      try { localStorage.setItem('gp_pulsar_open', '1'); } catch (_) {}
+      const msgs = document.getElementById('pulsarMessages');
+      if (msgs) msgs.scrollTop = msgs.scrollHeight;
       document.getElementById('pulsarInput').focus();
     }
     function closePulsar() {
       document.getElementById('pulsarModal').classList.remove('active');
-      chatHistory = [];
-      try { sessionStorage.removeItem('gp_pulsar_session_id'); } catch (_) {}
-      userId = 'pulsar_session_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
-      try { sessionStorage.setItem('gp_pulsar_session_id', userId); } catch (_) {}
+      try { localStorage.setItem('gp_pulsar_open', '0'); } catch (_) {}
     }
     function handleKeyDown(e) {
       if (e.key === 'Enter') {
@@ -4089,6 +4121,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       input.value = '';
 
       chatHistory.push({ role: 'user', content: text });
+      savePulsarState();
 
       const typingId = appendMessage('Pulsar is analyzing live gaming sources...', 'bot', true);
 
@@ -4110,7 +4143,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const data = await response.json();
         const reply = data.reply || 'Sorry, I had trouble processing that request.';
 
-        chatHistory.push({ role: 'assistant', content: reply });
+        if (/session memory cleared/i.test(reply)) {
+          chatHistory = [{ role: 'assistant', content: reply }];
+        } else {
+          chatHistory.push({ role: 'assistant', content: reply });
+        }
+        savePulsarState();
         updateMessage(typingId, formatMarkdown(reply));
       } catch (err) {
         console.error('Chat error:', err);
