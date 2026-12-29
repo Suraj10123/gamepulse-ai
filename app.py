@@ -3122,6 +3122,23 @@ def handle_pulsar_chat(messages, user_id=None):
     if any(k in lower_q for k in ["what do you remember", "what do you know about me", "my preferences", "show my preferences", "remember me"]):
         return f"🧠 **What Pulsar remembers in this session**\n\n{_memory_summary(mem)}", []
 
+    cap_triggers = [
+        "what can you do", "what do you do", "how can you help", "what can i ask",
+        "what are your features", "how do you work", "who are you", "what are you",
+        "capabilities", "help me",
+    ]
+    if lower_q.strip(" ?!.") in {"help", "hi", "hello", "hey"} or any(k in lower_q for k in cap_triggers):
+        return (
+            "I'm **Pulsar**, your gaming-focused AI concierge inside GamePulse. Here's what I can help you with:\n\n"
+            "- **Rankings & Metacritic lookups:** Ask for top games from any year (1990–2026), decade, generation, genre, or platform—retro or modern (e.g., *\"best game from 1999\"*, *\"highest rated PS3 game ever\"*, *\"best JRPGs of the decade\"*). Every title links directly to its Metacritic page.\n"
+            "- **Tailored recommendations:** Tell me what you like, your platform, and a timeframe (e.g., *\"I like Diablo and Final Fantasy, find me games like that on Switch 2 from the last year\"* or *\"best PS2 game if I liked God of War\"*).\n"
+            "- **Head-to-head comparisons & reviews:** Compare two games side-by-side (e.g., *\"Elden Ring vs Baldur's Gate 3\"*) or ask for scores, overviews, developers, and publishers.\n"
+            "- **Live gaming news:** Ask for today's articles, reviews, trailers, or patches pulled directly from GamePulse's live RSS feeds.\n"
+            "- **Session memory:** Tell me your platforms, favorite genres, or games you love—I'll remember them throughout our chat (say *\"what do you remember\"* or *\"clear memory\"* anytime).\n\n"
+            "Try clicking one of the quick chips below, or just ask naturally—typos included!",
+            [],
+        )
+
     explicit_remember = any(k in lower_q for k in ["remember that", "remember i", "remember my"])
     query_markers = [
         "best", "top", "recommend", "recommendation", "suggest", "similar", "like it",
@@ -3981,8 +3998,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="pulsar-messages" id="pulsarMessages">
         <div class="pulsar-msg pulsar-msg-bot">
           <strong>Hi! I'm Pulsar, your Gaming-Focused AI.</strong><br><br>
-          I use verified Metacritic rankings across all years (1990–2026), live news feeds, your session context, and saved preferences to answer factually and instantly.<br><br>
-          Ask for any year (e.g. <em>"best game from 1999"</em> or <em>"top games of 2004"</em>), decade rankings, game reviews, head-to-head comparisons, or personalized recommendations!
+          Here's what I can do for you:<br>
+          &bull; <strong>Rankings &amp; Metacritic links:</strong> Any year (1990–2026), decade, generation, genre, or platform (PS1–PS5, Switch 2, PC, Xbox, Dreamcast &amp; more)<br>
+          &bull; <strong>Personalized picks:</strong> e.g. <em>"I like God of War, best PS2 game like it?"</em> or <em>"best Switch 2 games like Final Fantasy"</em><br>
+          &bull; <strong>Reviews &amp; comparisons:</strong> Scores, developers, publishers, and side-by-side matchups<br>
+          &bull; <strong>Live news &amp; session memory:</strong> Latest RSS stories plus your saved gaming tastes<br><br>
+          Ask naturally—or tap a quick prompt below!
         </div>
       </div>
       <div class="pulsar-quick-prompts">
