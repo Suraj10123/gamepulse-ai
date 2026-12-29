@@ -1445,7 +1445,7 @@ METACRITIC_DNS_TTL = 300
 PLATFORM_ALIASES = {
     "steam deck": ["steam deck"],
     "switch 2": ["switch 2", "nintendo switch 2"],
-    "switch": ["switch", "nintendo switch"],
+    "switch": ["switch 1", "nintendo switch 1", "original switch", "og switch", "switch", "nintendo switch"],
     "ps5": ["ps5", "playstation 5"],
     "ps4": ["ps4", "playstation 4"],
     "ps3": ["ps3", "playstation 3"],
@@ -2622,15 +2622,38 @@ def _record_platform_score(record, platform):
     return None
 
 
+def _platform_text_matches(plat_text, platform):
+    if not plat_text or not platform:
+        return False
+    p_key = platform.lower()
+    # Split comma/slash-separated platform lists so "Switch 2" never satisfies "Switch"
+    items = [part.strip().lower() for part in re.split(r"[,/|]+", str(plat_text)) if part.strip()]
+    aliases = [a.lower() for a in PLATFORM_ALIASES.get(p_key, [p_key])]
+    for item in items:
+        if p_key == "switch" and "switch 2" in item:
+            continue
+        if p_key == "xbox" and "xbox 360" in item:
+            continue
+        if any(_has_term(item, [alias]) for alias in aliases):
+            return True
+    return False
+
+
 def _record_matches_platform(record, platform):
     if not platform:
         return True
-    aliases = PLATFORM_ALIASES.get(platform.lower(), [platform.lower()])
     local = record.get("local") or {}
-    local_platforms = str(local.get("platforms") or record.get("platforms") or "").lower()
-    if local_platforms and any(alias.lower() in local_platforms for alias in aliases):
+    local_platforms = str(local.get("platforms") or record.get("platforms") or "")
+    if local_platforms and _platform_text_matches(local_platforms, platform):
         return True
     detail = record.get("detail") or {}
+    if not detail:
+        return False
+    if platform.lower() == "switch":
+        # Ensure Switch 2-only Metacritic records don't satisfy plain Switch
+        plat_names = " , ".join(str(p.get("name") or "") for p in (detail.get("platforms") or []))
+        if plat_names:
+            return _platform_text_matches(plat_names, "switch")
     return _game_matches_platform(detail, platform)
 
 
@@ -3164,6 +3187,27 @@ def handle_pulsar_chat(messages, user_id=None):
         return f"💾 **Saved for this Pulsar session.**\n\n{_memory_summary(mem)}", []
     if changes and memory_only:
         return f"🧠 **Got it — I’ll keep that in mind for this Pulsar session.**\n\n{_memory_summary(mem)}", []
+
+    # Bare platform follow-up (e.g., "switch 1", "ps3", "on pc") re-runs the previous query for that platform
+    stripped_words = re.sub(r"[^a-z0-9\s]", "", lower_q).split()
+    followup_plat = _extract_platform(current_msg)
+    if followup_plat and 1 <= len(stripped_words) <= 4 and state.get("last_query"):
+        prev_q = state["last_query"]
+        prev_filters = _ranking_filters(prev_q, mem)
+        prev_filters["platform"] = followup_plat
+        reply, results = get_filtered_ranking_response(prev_filters)
+        if not results:
+            groq_ans = call_groq_api(
+                messages + [{"role": "user", "content": f"Repeat this request specifically for {followup_plat.upper()}: {prev_q}"}],
+                memory=mem,
+                grounded_context=reply or "",
+            )
+            if groq_ans:
+                state["last_query"] = f"{prev_q} ({followup_plat})"
+                return groq_ans, []
+        state["last_results"] = results
+        state["last_query"] = f"{prev_q} ({followup_plat})"
+        return reply, results
 
     last_results = _last_titles_from_history(history, state)
     ordinal_match = re.search(r"\b(?:tell me more about|more info on|details on|tell me about|what about)\s+(?:#|number\s+)?(\d+|first|second|third|fourth|fifth)\b", lower_q)
